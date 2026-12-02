@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createClient, isAnchored, isFailed, SellatApiError } from '../src/api.mjs';
-import { fromJsonl, toJsonl, verifyRecords, verifyTraceView } from '../src/trace.mjs';
+import { readTraceFile, toJsonl, verifyEntries, verifyTraceView } from '../src/trace.mjs';
 import { fileSize, mimeTypeFor, nameFromFilename, sha256File } from '../src/hash.mjs';
 
 const HELP = `sellat — proof of existence from your terminal (https://sellat.app)
@@ -29,7 +29,7 @@ Usage:
                     [--model <id>] [--input-hash <sha256>] [--idempotency-key <k>] [--qualified]
   sellat trace end [<trace-id>]           the close record; the trace takes no more
   sellat trace show [<trace-id>] [--out <file.jsonl>]   records, checked on this machine
-  sellat trace verify <file.jsonl>        check an exported trace, offline
+  sellat trace verify <file>              check an exported trace offline (.jsonl, or a link's trace.json)
                                           exit 0 closed and intact · 2 intact but open · 1 broken
 
 The file is hashed locally; only its SHA-256 leaves your machine. The one
@@ -261,7 +261,9 @@ function printTrace(view) {
 }
 
 async function traceCommand([action, ...rest]) {
-  const client = makeClient();
+  // `verify` works offline, with no account: the client is made only when a call needs it.
+  let made;
+  const client = new Proxy({}, { get: (_, key) => (made ??= makeClient())[key] });
   if (action === 'start') {
     const [name] = rest;
     if (!name) fail('trace start needs a <name>: how the trace shows on its link.');
@@ -337,16 +339,19 @@ async function traceCommand([action, ...rest]) {
     if (values.out) console.log(`saved     ${values.out}`);
   } else if (action === 'verify') {
     const [path] = rest;
-    if (!path) fail('trace verify needs a <file.jsonl>, as written by: sellat trace show <id> --out <file.jsonl>');
-    let records;
+    if (!path) fail('trace verify needs a file: the .jsonl of "sellat trace show --out", or the trace.json of a shared link.');
+    let entries;
     try {
-      records = fromJsonl(readFileSync(path, 'utf8'));
+      entries = readTraceFile(readFileSync(path, 'utf8'));
     } catch (error) {
       fail(`could not read ${path}: ${error.message}`);
     }
-    const verdict = verifyRecords(records);
+    const verdict = verifyEntries(entries);
     if (values.json) console.log(JSON.stringify(verdict, null, 2));
-    else printVerdict(verdict, 'checked  ');
+    else {
+      printVerdict(verdict, 'checked  ');
+      if (verdict.withheld) console.log(`          ${verdict.withheld} record(s) hidden by the owner: their place and hash are checked, not their content.`);
+    }
     // 0: intact and closed · 2: intact but open (the tail cannot be checked) · 1: broken.
     process.exit(verdict.integrity !== 'intact' ? 1 : verdict.completeness === 'closed' ? 0 : 2);
   } else {

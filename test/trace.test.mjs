@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createClient } from '../src/api.mjs';
-import { fromJsonl, jcs, recordHash, sessionHash, toJsonl, verifyRecords, verifyTraceView } from '../src/trace.mjs';
+import { fromJsonl, jcs, readTraceFile, recordHash, sessionHash, toJsonl, verifyEntries, verifyRecords, verifyTraceView } from '../src/trace.mjs';
 
 // Built by sellat-app's own code (tests/trace/fixture.test.ts there); this
 // verifier is written separately and must reach the same verdict.
@@ -36,6 +36,7 @@ test('the fixture built by sellat-app verifies here as intact and closed', () =>
     firstBroken: null,
     completeness: 'closed',
     records: 5,
+    withheld: 0,
     headSha256: recordHash(records()[4]),
   });
 });
@@ -121,4 +122,38 @@ test('the client opens, steps with only the hash of a file, and closes', async (
   assert.equal(calls[1].options.headers['Content-Type'], 'application/json');
   assert.equal(calls[2].url, 'https://api.example/api/v2/traces/tr/close');
   assert.equal(calls[2].options.method, 'POST');
+});
+
+test('a link\'s trace.json with a hidden record still verifies, and the hidden record cannot be swapped', () => {
+  const list = records();
+  const entries = list.map((record, index) =>
+    index === 2 ? { withheld: { sequence_number: 2, record_sha256: recordHash(record) }, proof_id: 'p2' } : { record, proof_id: `p${index}` }
+  );
+  const file = JSON.stringify({ format: 'sellat-trace-export/1', record_format: 'draft-sharif-agent-audit-trail-09', entries }, null, 2);
+  const read = readTraceFile(file);
+  const verdict = verifyEntries(read);
+  assert.equal(verdict.integrity, 'intact');
+  assert.equal(verdict.completeness, 'closed');
+  assert.equal(verdict.withheld, 1);
+
+  read[2] = { withheld: { sequence_number: 2, record_sha256: 'a'.repeat(64) } };
+  assert.deepEqual(verifyEntries(read).firstBroken, { index: 3, problem: 'link' });
+});
+
+test('readTraceFile reads the .jsonl export as records', () => {
+  assert.deepEqual(readTraceFile(FIXTURE), records().map((record) => ({ record })));
+});
+
+test('trace verify needs no account: it runs with no token at all', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'sellat-trace-'));
+  const file = join(dir, 'trace.jsonl');
+  writeFileSync(file, FIXTURE);
+  const env = { ...process.env };
+  delete env.SELLAT_API_TOKEN;
+  const out = execFileSync(process.execPath, [new URL('../bin/sellat.mjs', import.meta.url).pathname, 'trace', 'verify', file], { env, encoding: 'utf8' });
+  assert.match(out, /chain intact · closed \(5 records\)/);
 });
