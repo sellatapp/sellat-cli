@@ -32,7 +32,7 @@ Usage:
   sellat trace show [<trace-id>] [--out <trace.json>]   records, checked on this machine; --out saves them with their proof ids
   sellat trace hide <n> [<n>...] | --none [<trace-id>]   which steps the link hides (the whole set, replaced)
   sellat trace verify <file>              check an exported trace offline (.jsonl, or a link's trace.json)
-                                          exit 0 closed and intact · 2 intact but open · 1 broken
+                                          exit 0 closed and intact · 4 intact but open · 1 broken
 
 The file is hashed locally and its bytes never leave your machine, unless you
 ask for custody: "--store", "original put", or a trace opened with "--store",
@@ -280,7 +280,8 @@ function printVerdict(verdict, label) {
 }
 
 /** 0 intact and closed · 2 intact but open · 1 broken. */
-const verdictCode = (verdict) => (verdict.integrity !== 'intact' ? 1 : verdict.completeness === 'closed' ? 0 : 2);
+/* The same codes as `sellat-verify trace`: 0 intact and closed, 4 intact but open, 1 broken. */
+const verdictCode = (verdict) => (verdict.integrity !== 'intact' ? 1 : verdict.completeness === 'closed' ? 0 : 4);
 
 /**
  * Every record of a trace from the API, checked here: each hashes to what the

@@ -199,7 +199,7 @@ test('trace verify needs no account, and its exit code says closed (0), open (2)
   const closed = run('closed.jsonl', FIXTURE);
   assert.equal(closed.status, 0);
   assert.match(closed.stdout, /chain intact · closed \(5 records\)/);
-  assert.equal(run('open.jsonl', records().slice(0, 3).map(jcs).join('\n') + '\n').status, 2);
+  assert.equal(run('open.jsonl', records().slice(0, 3).map(jcs).join('\n') + '\n').status, 4);
   const broken = run('broken.jsonl', FIXTURE.replace('"outcome":"success"', '"outcome":"failure"'));
   assert.equal(broken.status, 1);
   assert.match(broken.stdout, /BROKEN at record/);

@@ -203,7 +203,7 @@ $ npx sellat-verify trace report-q3.json --fetch   # the chain and its date, wit
 - Each record is anchored by its own proof, at your plan's speed. `trace show`
   and `trace verify` recompute every hash on your machine and compare the
   head with the one the server states; they exit 1 when the chain is broken
-  (`trace verify`: 0 closed, 2 open, 1 broken). That shows the records are
+  (`trace verify`: 0 closed, 4 open, 1 broken, as in `sellat-verify trace`). That shows the records are
   consistent, **not when they existed**: for the date, save the trace with
   `--out trace.json` — it keeps every record's proof id — and run
   [`sellat-verify trace`](https://github.com/skanthemore/sellat-verify),
