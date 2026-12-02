@@ -128,14 +128,21 @@ if (values.help || !command) {
   process.exit(command ? 0 : 2);
 }
 
+/**
+ * Text from the server or from a file, made safe to print: control characters
+ * (terminal escapes included) become spaces, so nothing received can steer the
+ * terminal or fake a line such as «chain intact» (second review, R14).
+ */
+const plain = (value) => String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
+
 function fail(message) {
-  console.error(`error: ${message}`);
+  console.error(`error: ${plain(message)}`);
   process.exit(1);
 }
 
 /** `trace verify` keeps 1 for «broken», as sellat-verify does: anything that stops the check itself is 2. */
 function failUsage(message) {
-  console.error(`error: ${message}`);
+  console.error(`error: ${plain(message)}`);
   process.exit(2);
 }
 
@@ -306,11 +313,11 @@ async function fetchAndCheck(client, id) {
 }
 
 function printTrace(view) {
-  console.log(`trace     ${view.id}`);
-  console.log(`name      ${view.name}`);
-  console.log(`state     ${view.state} · ${view.records} records`);
+  console.log(`trace     ${plain(view.id)}`);
+  console.log(`name      ${plain(view.name)}`);
+  console.log(`state     ${plain(view.state)} · ${plain(view.records)} records`);
   const declared = view.declared_by_agent ?? {};
-  console.log(`agent     ${declared.agent_id ?? ''} ${declared.agent_version ?? ''}  (declared by the agent)`);
+  console.log(`agent     ${plain(declared.agent_id)} ${plain(declared.agent_version)}  (declared by the agent)`);
   console.log(`head      ${short(view.head?.record_sha256)}`);
 }
 
@@ -414,21 +421,21 @@ async function traceCommand([action, ...rest]) {
     if (values.json) {
       console.log(JSON.stringify({ ...result, original: stored?.original ?? result.file?.original ?? null, original_error: storeProblem }, null, 2));
     } else {
-      console.log(`record    #${result.sequence} ${result.record.action_type} · ${result.record.outcome}${result.replayed ? ' (already recorded)' : ''}`);
+      console.log(`record    #${plain(result.sequence)} ${plain(result.record.action_type)} · ${plain(result.record.outcome)}${result.replayed ? ' (already recorded)' : ''}`);
       console.log(`hash      ${result.record_sha256}`);
       console.log(`after     ${short(result.record.prev_hash)}`);
-      if (result.file) console.log(`file      ${result.file.id}  ${result.file.name ?? ''}`);
+      if (result.file) console.log(`file      ${plain(result.file.id)}  ${plain(result.file.name)}`);
       if (stored || alreadyKept) console.log(`original  in custody (${(stored ?? result.file).original?.size_bytes ?? file?.size ?? '?'} bytes)`);
       else if (values.file && !keep) console.log('original  stays on this machine: its bytes were not sent. Keep it exactly as it is.');
     }
     const seal = result.file?.qualified;
     if (seal?.state === 'not_issued') {
       // The step and the file's proof exist; only the seal did not come out.
-      console.error(`warning: the step is recorded, but the file's qualified seal was not issued (${seal.code}): ${seal.message} — "sellat seal ${result.file.id}" when there is a seal to spend.`);
+      console.error(`warning: the step is recorded, but the file's qualified seal was not issued (${plain(seal.code)}): ${plain(seal.message)} — "sellat seal ${plain(result.file.id)}" when there is a seal to spend.`);
       process.exitCode = 3;
     }
     if (storeProblem) {
-      console.error(`warning: ${storeProblem}`);
+      console.error(`warning: ${plain(storeProblem)}`);
       process.exitCode = 3;
     }
   } else if (action === 'end') {
@@ -476,8 +483,8 @@ async function traceCommand([action, ...rest]) {
       const hidden = new Set(view.hidden ?? []);
       for (const row of rows) {
         const r = row.record;
-        const what = r.action_type === 'lifecycle' ? r.action_detail.event : `${r.action_type} · ${r.outcome}`;
-        console.log(`#${String(row.sequence).padEnd(4)} ${r.timestamp}  ${what}${r.output_hash ? `  file ${short(r.output_hash)}` : ''}${hidden.has(row.sequence) ? '  (hidden on the link)' : ''}`);
+        const what = r.action_type === 'lifecycle' ? r.action_detail?.event : `${r.action_type} · ${r.outcome}`;
+        console.log(`#${plain(row.sequence).padEnd(4)} ${plain(r.timestamp)}  ${plain(what)}${r.output_hash ? `  file ${plain(short(r.output_hash))}` : ''}${hidden.has(row.sequence) ? '  (hidden on the link)' : ''}`);
       }
       console.log('');
       printVerdict(verdict, 'checked  ');
@@ -699,6 +706,10 @@ try {
 } catch (error) {
   if (error instanceof SellatApiError) {
     fail(error.message);
+  }
+  // The API could not be reached: said in one line, not a stack trace (second review, R10).
+  if (error instanceof TypeError && /fetch/i.test(error.message)) {
+    fail(`could not reach the Sellat API: ${error.cause?.code ?? error.cause?.message ?? error.message}`);
   }
   throw error;
 }

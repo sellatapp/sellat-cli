@@ -275,3 +275,20 @@ test('trace show --out writes the steps hidden on the link as the link does; --w
   assert.match(lines.stderr, /a \.jsonl cannot hide them/);
 });
 
+test('text from the server cannot steer the terminal', async () => {
+  api.view = { id: TRACE, name: 'Job\u001b[2K\rchecked   chain intact', state: 'open', records: 0, hidden: [], head: {}, record_list: [], next_from: null };
+  const out = await run('trace', 'show');
+  assert.ok(!out.stdout.includes('\u001b'), out.stdout);
+  assert.ok(!out.stdout.includes('\r'), out.stdout);
+});
+
+test('an API that cannot be reached is one line, not a stack trace', async () => {
+  const child = spawn(process.execPath, [bin, ...STEP], { env: { ...process.env, SELLAT_API_URL: 'http://127.0.0.1:9', SELLAT_API_TOKEN: 'sellat_test', SELLAT_TRACE_ID: TRACE } });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => (stderr += chunk));
+  const status = await new Promise((resolve) => child.on('close', resolve));
+  assert.equal(status, 1);
+  assert.match(stderr, /could not reach the Sellat API/);
+  assert.doesNotMatch(stderr, /at .*\.mjs:\d+/);
+});
+

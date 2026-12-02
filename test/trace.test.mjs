@@ -187,7 +187,7 @@ test('the client opens, steps with only the hash of a file, closes and reads by 
   assert.deepEqual(read.map((row) => row.sequence), [0, 1]);
 });
 
-test('trace verify needs no account, and its exit code says closed (0), open (2) or broken (1)', () => {
+test('trace verify needs no account, and its exit code says closed (0), open (4) or broken (1)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'sellat-trace-'));
   const env = { ...process.env };
   delete env.SELLAT_API_TOKEN;
@@ -218,6 +218,6 @@ test('src/trace.mjs is the same file in sellat-cli and sellat-verify', async () 
   const { createHash } = await import('node:crypto');
   const { readFileSync } = await import('node:fs');
   const source = readFileSync(new URL('../src/trace.mjs', import.meta.url));
-  assert.equal(createHash('sha256').update(source).digest('hex'), '8bf25adcbbfa42f1d41b415d7c13bfd21d03614b5cd56d4535952699e10391e2');
+  assert.equal(createHash('sha256').update(source).digest('hex'), 'ead41d737701961f224c19c0e36309324b8485797917ad8216200c870e171a2e');
 });
 
