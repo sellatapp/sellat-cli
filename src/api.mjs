@@ -268,9 +268,14 @@ export function createClient({
       });
     },
 
-    /** The close record: it commits to every record before it. Closing twice is harmless. */
-    closeTrace(id) {
-      return request('POST', `${tracePath(id)}/close`);
+    /**
+     * The close record: it commits to every record before it. Closing twice is
+     * harmless. `qualified: true` also seals the close record's hash with the
+     * qualified eIDAS timestamp — one seal for the whole trace, spent from the
+     * account (402 when there is none); asking again returns the same seal.
+     */
+    closeTrace(id, { qualified } = {}) {
+      return request('POST', `${tracePath(id)}/close`, qualified ? { body: { qualified: true } } : {});
     },
 
     /** The trace, every record as it was hashed, and the server's verdict. */

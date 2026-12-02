@@ -205,6 +205,11 @@ $ sellat trace verify report-q3.jsonl      # offline, no account, no Sellat
   `sellat link "<name>"` shares it like any other.
 - Opening and closing are free; each step counts against a daily step budget
   the size of your proof budget.
+- `trace end --qualified` also seals the close record with the qualified
+  eIDAS timestamp (RFC 3161). The close record commits to every record, so
+  one seal covers the whole trace; it spends one seal of your account, and
+  asking again returns the same seal. A trace closed without it can be
+  sealed later the same way.
 
 ## What a stamp claims
 

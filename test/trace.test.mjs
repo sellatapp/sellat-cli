@@ -109,6 +109,7 @@ test('the client opens, steps with only the hash of a file, and closes', async (
     idempotencyKey: 'step-1',
   });
   await client.closeTrace('tr');
+  await client.closeTrace('tr', { qualified: true });
 
   assert.equal(calls[0].url, 'https://api.example/api/v2/traces');
   assert.deepEqual(JSON.parse(calls[0].options.body), { name: 'Job', agent_version: '1.0.0', agent_id: 'urn:agent:x' });
@@ -122,6 +123,8 @@ test('the client opens, steps with only the hash of a file, and closes', async (
   assert.equal(calls[1].options.headers['Content-Type'], 'application/json');
   assert.equal(calls[2].url, 'https://api.example/api/v2/traces/tr/close');
   assert.equal(calls[2].options.method, 'POST');
+  assert.equal(calls[2].options.body, undefined);
+  assert.deepEqual(JSON.parse(calls[3].options.body), { qualified: true });
 });
 
 test('a link\'s trace.json with a hidden record still verifies, and the hidden record cannot be swapped', () => {

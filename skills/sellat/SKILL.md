@@ -230,6 +230,11 @@ of them. Needs Route A (an API key).
    npx -y sellat-cli trace end
    ```
 
+   Add `--qualified` only when the user asks for it, or when the date must
+   hold up before a third party and the user agrees (rule 2): it seals the
+   close record, and so the whole trace, with one qualified timestamp, and
+   spends one seal of the account.
+
 4. **Share it** only if the user wants it shared (rule 5): a trace is a group,
    so `npx -y sellat-cli link "Report Q3 – ACME"` gives its URL. To check it
    without trusting Sellat: `trace show --out trace.jsonl`, then

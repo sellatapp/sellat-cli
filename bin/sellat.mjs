@@ -27,7 +27,7 @@ Usage:
   sellat trace step [<trace-id>] --type <action_type> [--detail key=value]... [--detail-json <json>]
                     [--file <path> | --hash <sha256>] [--name <name>] [--outcome <o>] [--phase <p>]
                     [--model <id>] [--input-hash <sha256>] [--idempotency-key <k>] [--qualified] [--store]
-  sellat trace end [<trace-id>]           the close record; the trace takes no more
+  sellat trace end [<trace-id>] [--qualified]   the close record; --qualified seals it (one seal, the whole trace)
   sellat trace show [<trace-id>] [--out <file.jsonl>]   records, checked on this machine
   sellat trace verify <file>              check an exported trace offline (.jsonl, or a link's trace.json)
                                           exit 0 closed and intact · 2 intact but open · 1 broken
@@ -343,11 +343,17 @@ async function traceCommand([action, ...rest]) {
       process.exitCode = 3;
     }
   } else if (action === 'end') {
-    const view = await client.closeTrace(traceIdFrom(rest[0]));
+    const view = await client.closeTrace(traceIdFrom(rest[0]), { qualified: values.qualified === true });
     if (values.json) console.log(JSON.stringify(view, null, 2));
     else {
       printTrace(view);
       printVerdict(verifyTraceView(view), 'checked  ');
+      const seal = view.close_seal?.qualified;
+      if (seal) {
+        console.log(`qualified ${seal.state}${seal.authority ? ` · ${seal.authority} · ${seal.time}` : ''}  (on the close record: it covers every record)`);
+        if (seal.tsr_url) console.log(`tsr       ${seal.tsr_url}`);
+        if (view.close_seal.urls?.certificate) console.log(`cert      ${view.close_seal.urls.certificate}`);
+      }
     }
   } else if (action === 'show') {
     const view = await client.trace(traceIdFrom(rest[0]));
