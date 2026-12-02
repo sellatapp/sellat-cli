@@ -175,9 +175,9 @@ $ export SELLAT_TRACE_ID=$(sellat trace start "Report Q3 – ACME" --agent-versi
 $ sellat trace step --type tool_call --detail tool_name=crm_export --detail parameters_hash=<sha256>
 $ sellat trace step --type decision --detail decision_type=generate --file report.pdf
 $ sellat trace end
-$ sellat trace show --out report-q3.jsonl
+$ sellat trace show --out report-q3.json
 checked   chain intact · closed (4 records)
-$ sellat trace verify report-q3.jsonl      # offline, no account, no Sellat
+$ npx sellat-verify trace report-q3.json --fetch   # the chain and its date, without trusting Sellat
 ```
 
 - The records follow the IETF Internet-Draft **Agent Audit Trail**
@@ -197,9 +197,13 @@ $ sellat trace verify report-q3.jsonl      # offline, no account, no Sellat
   custody, seal a frozen copy and never touch it. Exit code 3: the step was
   recorded but its original was not kept.
 - Each record is anchored by its own proof, at your plan's speed. `trace show`
-  and `trace verify` recompute every hash on your machine; they do not trust
-  the server's verdict. `trace verify` exits 0 when the trace is intact and
-  closed, 2 when it is intact but open, 1 when it is broken.
+  and `trace verify` recompute every hash on your machine and compare the
+  head with the one the server states; they exit 1 when the chain is broken
+  (`trace verify`: 0 closed, 2 open, 1 broken). That shows the records are
+  consistent, **not when they existed**: for the date, save the trace with
+  `--out trace.json` — it keeps every record's proof id — and run
+  [`sellat-verify trace`](https://github.com/skanthemore/sellat-verify),
+  which reads the anchor from the chain.
 - What the agent says about itself (`--agent-id`, `--principal-*`) is shown
   as declared: Sellat cannot check it. The trace is a group, so
   `sellat link "<name>"` shares it like any other.

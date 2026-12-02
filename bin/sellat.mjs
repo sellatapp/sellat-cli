@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createClient, isAnchored, isFailed, SellatApiError } from '../src/api.mjs';
-import { readTraceFile, toJsonl, verifyEntries, verifyTraceView } from '../src/trace.mjs';
+import { readTraceFile, toExport, toJsonl, verifyEntries, verifyRows } from '../src/trace.mjs';
 import { fileSize, mimeTypeFor, nameFromFilename, sha256File } from '../src/hash.mjs';
 
 const HELP = `sellat — proof of existence from your terminal (https://sellat.app)
@@ -28,7 +28,7 @@ Usage:
                     [--file <path> | --hash <sha256>] [--name <name>] [--outcome <o>] [--phase <p>]
                     [--model <id>] [--input-hash <sha256>] [--idempotency-key <k>] [--qualified] [--store]
   sellat trace end [<trace-id>] [--qualified]   the close record; --qualified seals it (one seal, the whole trace)
-  sellat trace show [<trace-id>] [--out <file.jsonl>]   records, checked on this machine
+  sellat trace show [<trace-id>] [--out <trace.json>]   records, checked on this machine; --out saves them with their proof ids
   sellat trace verify <file>              check an exported trace offline (.jsonl, or a link's trace.json)
                                           exit 0 closed and intact · 2 intact but open · 1 broken
 
@@ -245,16 +245,39 @@ function stepDetail() {
   return detail;
 }
 
-const VERDICT_WORDS = {
-  intact: { closed: 'chain intact · closed', open: 'chain intact · open: without a close record nobody can tell whether records are missing at the end' },
-};
-
 function printVerdict(verdict, label) {
-  if (verdict.integrity === 'intact') {
-    console.log(`${label} ${VERDICT_WORDS.intact[verdict.completeness]} (${verdict.records} records)`);
-  } else {
+  if (verdict.integrity !== 'intact') {
     console.log(`${label} BROKEN at record ${verdict.firstBroken.index}: ${verdict.firstBroken.problem}`);
+    return;
   }
+  const state =
+    verdict.completeness === 'closed'
+      ? 'closed'
+      : 'open: without a close record nobody can tell whether records are missing at the end';
+  console.log(`${label} chain intact · ${state} (${verdict.records} records)`);
+  if (verdict.withheld) {
+    console.log(`          ${verdict.withheld} record(s) hidden by the owner: their place and hash are in the chain, their content was not checked.`);
+    if (verdict.completeness !== 'closed' && verdict.linkedFrom > 0) {
+      console.log(`          Open trace: only records ${verdict.linkedFrom}–${verdict.anchorIndex} are chained to its last visible record.`);
+    }
+  }
+}
+
+/** 0 intact and closed · 2 intact but open · 1 broken. */
+const verdictCode = (verdict) => (verdict.integrity !== 'intact' ? 1 : verdict.completeness === 'closed' ? 0 : 2);
+
+/**
+ * Every record of a trace from the API, checked here: each hashes to what the
+ * server stored, the chain holds, and the head the server states is the one
+ * the records lead to.
+ */
+async function fetchAndCheck(client, id) {
+  const { view, rows } = await client.traceWithRecords(id);
+  let verdict = verifyRows(rows);
+  if (verdict.integrity === 'intact' && (rows.length !== view.records || verdict.headSha256 !== view.head?.record_sha256)) {
+    verdict = { ...verdict, integrity: 'broken', firstBroken: { index: Math.max(0, rows.length - 1), problem: 'head_mismatch' } };
+  }
+  return { view, rows, verdict };
 }
 
 function printTrace(view) {
@@ -343,45 +366,54 @@ async function traceCommand([action, ...rest]) {
       process.exitCode = 3;
     }
   } else if (action === 'end') {
-    const view = await client.closeTrace(traceIdFrom(rest[0]), { qualified: values.qualified === true });
-    if (values.json) console.log(JSON.stringify(view, null, 2));
+    const id = traceIdFrom(rest[0]);
+    const closed = await client.closeTrace(id, { qualified: values.qualified === true });
+    // The answer carries only the close record: the chain is read back and checked here.
+    const { view, verdict } = await fetchAndCheck(client, id);
+    if (values.json) console.log(JSON.stringify({ ...closed, checked_here: verdict }, null, 2));
     else {
       printTrace(view);
-      printVerdict(verifyTraceView(view), 'checked  ');
-      const seal = view.close_seal?.qualified;
+      printVerdict(verdict, 'checked  ');
+      const seal = closed.close_seal?.qualified;
       if (seal) {
         console.log(`qualified ${seal.state}${seal.authority ? ` · ${seal.authority} · ${seal.time}` : ''}  (on the close record: it covers every record)`);
         if (seal.tsr_url) console.log(`tsr       ${seal.tsr_url}`);
-        if (view.close_seal.urls?.certificate) console.log(`cert      ${view.close_seal.urls.certificate}`);
+        if (closed.close_seal.urls?.certificate) console.log(`cert      ${closed.close_seal.urls.certificate}`);
       }
     }
+    if (verdict.integrity !== 'intact') process.exitCode = 1;
   } else if (action === 'show') {
-    const view = await client.trace(traceIdFrom(rest[0]));
-    const verdict = verifyTraceView(view);
-    if (values.out) {
-      writeFileSync(values.out, toJsonl(view));
+    const { view, rows, verdict } = await fetchAndCheck(client, traceIdFrom(rest[0]));
+    // A chain that does not hold is never written to disk as if it were evidence.
+    const writes = values.out && verdict.integrity === 'intact';
+    if (writes) {
+      writeFileSync(values.out, values.out.endsWith('.jsonl') ? toJsonl(rows) : toExport(view, rows));
     }
     if (values.json) {
-      console.log(JSON.stringify({ ...view, checked_here: verdict }, null, 2));
-      return;
+      console.log(JSON.stringify({ ...view, record_list: rows, next_from: null, checked_here: verdict }, null, 2));
+    } else {
+      printTrace(view);
+      if (view.keeps_originals) console.log('originals kept in custody: every "trace step --file" uploads its file');
+      console.log('');
+      for (const row of rows) {
+        const r = row.record;
+        const what = r.action_type === 'lifecycle' ? r.action_detail.event : `${r.action_type} · ${r.outcome}`;
+        console.log(`#${String(row.sequence).padEnd(4)} ${r.timestamp}  ${what}${r.output_hash ? `  file ${short(r.output_hash)}` : ''}`);
+      }
+      console.log('');
+      printVerdict(verdict, 'checked  ');
+      console.log('          (every hash recomputed here. This shows the records are consistent, not when they existed:');
+      console.log('           for the date, save it with --out trace.json and run: npx sellat-verify trace trace.json --fetch)');
+      if (writes) console.log(`saved     ${values.out}`);
+      else if (values.out) console.log(`not saved ${values.out}: the chain does not hold.`);
     }
-    printTrace(view);
-    console.log('');
-    for (const row of view.record_list ?? []) {
-      const r = row.record;
-      const what = r.action_type === 'lifecycle' ? r.action_detail.event : `${r.action_type} · ${r.outcome}`;
-      console.log(`#${String(row.sequence).padEnd(4)} ${r.timestamp}  ${what}${r.output_hash ? `  file ${short(r.output_hash)}` : ''}`);
-    }
-    console.log('');
-    printVerdict(verdict, 'checked  ');
-    console.log('          (recomputed here from the records; each record\'s date is its own proof: sellat status <proof_id>)');
-    if (values.out) console.log(`saved     ${values.out}`);
+    if (verdict.integrity !== 'intact') process.exitCode = 1;
   } else if (action === 'verify') {
     const [path] = rest;
-    if (!path) fail('trace verify needs a file: the .jsonl of "sellat trace show --out", or the trace.json of a shared link.');
+    if (!path) fail('trace verify needs a file: the trace.json of "sellat trace show --out" or of a shared link, or a .jsonl of records.');
     let entries;
     try {
-      entries = readTraceFile(readFileSync(path, 'utf8'));
+      ({ entries } = readTraceFile(readFileSync(path, 'utf8')));
     } catch (error) {
       fail(`could not read ${path}: ${error.message}`);
     }
@@ -389,10 +421,9 @@ async function traceCommand([action, ...rest]) {
     if (values.json) console.log(JSON.stringify(verdict, null, 2));
     else {
       printVerdict(verdict, 'checked  ');
-      if (verdict.withheld) console.log(`          ${verdict.withheld} record(s) hidden by the owner: their place and hash are checked, not their content.`);
+      console.log('          (the chain only. For the date: npx sellat-verify trace <trace.json> --fetch)');
     }
-    // 0: intact and closed · 2: intact but open (the tail cannot be checked) · 1: broken.
-    process.exit(verdict.integrity !== 'intact' ? 1 : verdict.completeness === 'closed' ? 0 : 2);
+    process.exit(verdictCode(verdict));
   } else {
     fail('trace needs: start | step | end | show | verify. See: sellat --help');
   }

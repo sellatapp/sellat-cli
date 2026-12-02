@@ -21,7 +21,7 @@
  *   POST   /api/v2/traces                       open a trace (a chained group): its genesis record
  *   POST   /api/v2/traces/:id/steps             one step, chained to the one before, with or without a file
  *   POST   /api/v2/traces/:id/close             the close record; the trace takes no more
- *   GET    /api/v2/traces/:id                   the trace, every record, the server's verdict
+ *   GET    /api/v2/traces/:id?from&limit        the trace, its verdict, its records by page
  *
  * Proofs are batched in a Merkle tree and anchored on Polygon within
  * minutes; every batch root is also attested on Bitcoin through
@@ -278,9 +278,31 @@ export function createClient({
       return request('POST', `${tracePath(id)}/close`, qualified ? { body: { qualified: true } } : {});
     },
 
-    /** The trace, every record as it was hashed, and the server's verdict. */
-    trace(id) {
-      return request('GET', tracePath(id));
+    /**
+     * The trace, the server's verdict and one page of records as they were
+     * hashed: `from` is a record position, `next_from` in the answer the next
+     * page's, null at the end.
+     */
+    trace(id, { from, limit } = {}) {
+      const params = new URLSearchParams();
+      if (from) params.set('from', String(from));
+      if (limit) params.set('limit', String(limit));
+      const query = params.toString();
+      return request('GET', `${tracePath(id)}${query ? `?${query}` : ''}`);
+    },
+
+    /** The trace with every record, read page by page. */
+    async traceWithRecords(id) {
+      const first = await this.trace(id, { limit: 500 });
+      const rows = [...(first.record_list ?? [])];
+      let next = first.next_from;
+      while (next !== null && next !== undefined) {
+        const page = await this.trace(id, { from: next, limit: 500 });
+        rows.push(...(page.record_list ?? []));
+        // A server that does not advance would loop for ever.
+        next = page.next_from > next ? page.next_from : null;
+      }
+      return { view: first, rows };
     },
   };
 }

@@ -237,8 +237,11 @@ of them. Needs Route A (an API key).
 
 4. **Share it** only if the user wants it shared (rule 5): a trace is a group,
    so `npx -y sellat-cli link "Report Q3 – ACME"` gives its URL. To check it
-   without trusting Sellat: `trace show --out trace.jsonl`, then
-   `trace verify trace.jsonl` (exit 0 closed and intact, 2 open, 1 broken).
+   without trusting Sellat: `npx -y sellat-cli trace show --out trace.json`,
+   then `npx -y sellat-verify trace trace.json --fetch`, which recomputes the
+   chain and reads its date from the public network (exit 0 verified, 4
+   intact but open or not dated yet, 1 failed). `trace verify` alone checks
+   the chain, not the date.
 
 Be accurate: the trace shows what you **recorded**, in that order, and that
 none of it changed. It does not show that what you recorded is true, or that
