@@ -252,7 +252,8 @@ export function createClient({
      * One step. `actionType` is required: tool_call, tool_response, decision,
      * delegation, escalation or error, each with the `actionDetail` keys the
      * draft requires. `file` ({ hash, name?, size?, mime_type?, qualified? })
-     * creates the file's own proof first; only its hash is sent.
+     * creates the file's own proof first; its hash, name, size and type are sent,
+     * never its bytes.
      */
     traceStep(id, { actionType, actionDetail, outcome, recordPhase, inputHash, modelId, file, idempotencyKey }) {
       return request('POST', `${tracePath(id)}/steps`, {

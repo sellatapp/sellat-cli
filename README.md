@@ -198,14 +198,21 @@ $ npx sellat-verify trace report-q3.json --fetch   # the chain and its date, wit
   custody, seal a frozen copy and never touch it. A step on a trace that
   keeps originals says so before uploading; `--no-store` keeps one file
   local. The file is read once, so what is kept is exactly what was hashed.
-  Exit code 3: the step was recorded but its original was not kept — run the
-  same command again with the same `--idempotency-key` to finish it.
+  Exit code 3: the step was recorded but something asked for was not done —
+  its original was not kept (run the same command again with the same
+  `--idempotency-key` to finish it), or its file's qualified seal was not
+  issued (`sellat seal <file id>` adds it later).
 - Each record is anchored by its own proof, at your plan's speed. `trace show`
-  and `trace verify` recompute every hash on your machine and compare the
-  head with the one the server states; they exit 1 when the chain is broken
-  (`trace verify`: 0 closed, 4 open, 1 broken, as in `sellat-verify trace`). That shows the records are
-  consistent, **not when they existed**: for the date, save the trace with
-  `--out trace.json` — it keeps every record's proof id — and run
+  recomputes every hash on your machine and compares the head with the one
+  the server states; `trace verify` does the same on a saved file. Both exit
+  1 when the chain is broken
+  (`trace verify`: 0 closed, 4 open, 1 broken, 2 file not found, as in
+  `sellat-verify trace`; `trace end` also exits 1 if the trace read back is
+  not closed). That shows the records are consistent, **not when they
+  existed**: for the date, save the trace with `--out trace.json` — it keeps
+  every record's proof id, and writes the steps hidden on the link as the
+  link does, place and hash only (`--with-hidden` keeps them in full, for
+  you only) — and run
   [`sellat-verify trace`](https://github.com/skanthemore/sellat-verify),
   which reads the anchor from the chain.
 - What the agent says about itself (`--agent-id`, `--principal-*`) is shown
@@ -215,7 +222,8 @@ $ npx sellat-verify trace report-q3.json --fetch   # the chain and its date, wit
   shows every record** — each step's type and details, the ids, the file
   names — not only names. `sellat trace hide 2 5` hides steps on the link:
   their place and hash stay and the chain still verifies; their content is
-  not shown. Hiding is not erasing.
+  not shown. The list replaces the previous one, and the command says which
+  steps show again. Hiding is not erasing.
 - Opening and closing are free; each step counts against a daily step budget
   the size of your proof budget.
 - `trace end --qualified` also seals the close record with the qualified

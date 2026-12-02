@@ -1,6 +1,6 @@
 ---
 name: sellat
-description: Create independently verifiable proof that an exact file or record existed at a given time and has not changed since (proof of existence, timestamping, tamper-evident audit trail). Hashes locally with SHA-256 and sends only the hash; anchors it on Polygon and Bitcoin, with an optional eIDAS qualified timestamp. Use when the user wants to timestamp, notarize, seal or protect a file, contract, photo, dataset, release or log; when an agent must leave evidence of its own outputs, decisions or execution logs; when a job in several steps should end as one verifiable file with a single link a person can open; or when checking a file against an existing Sellat proof. Works with a Sellat API key or, without an account, paying per call over x402 (USDC on Base).
+description: Create independently verifiable proof that an exact file or record existed at a given time and has not changed since (proof of existence, timestamping, tamper-evident audit trail). Hashes locally with SHA-256 and sends the hash, never the file's bytes unless custody is asked for; anchors it on Polygon and Bitcoin, with an optional eIDAS qualified timestamp. Use when the user wants to timestamp, notarize, seal or protect a file, contract, photo, dataset, release or log; when an agent must leave evidence of its own outputs, decisions or execution logs; when a job in several steps should end as one verifiable file with a single link a person can open; or when checking a file against an existing Sellat proof. Works with a Sellat API key or, without an account, paying per call over x402 (USDC on Base).
 license: MIT
 compatibility: Requires Node.js 18.11+ and network access to sellat.app. The pay-per-call route also needs the npm packages @x402/fetch, @x402/evm and viem at the versions pinned in scripts/package-lock.json, and a wallet with USDC on Base set up by the user.
 metadata:
@@ -231,10 +231,14 @@ of them. Needs Route A (an API key).
 
    `--file` hashes the file locally and creates its own proof; its bytes do
    not travel — unless the trace keeps originals, or you add `--store` to
-   this step with the user's yes. Exit code 3 means the step was recorded
-   but the original was not kept: tell the user and run the same command
-   again with the same `--idempotency-key`, which finishes the upload
-   without recording the step twice. Without custody, `--file` must point at
+   this step with the user's yes. On a trace you did not open, run
+   `trace show` first: it says whether the trace keeps originals, and if it
+   does and the user has not agreed to that, add `--no-store`. Exit code 3
+   means the step was recorded but something asked for was not done: the
+   original was not kept (run the same command again with the same
+   `--idempotency-key`, which finishes the upload without recording the
+   step twice), or the file's qualified seal was not issued (tell the user;
+   `sellat seal <file id>` adds it later). Tell the user either way. Without custody, `--file` must point at
    a frozen copy (rule 6). Hashes in `--detail` are SHA-256 of what you sent or received,
    never the content itself. Use `--idempotency-key` so a retry does not
    write the step twice. A denial or an escalation must be recorded
@@ -254,16 +258,20 @@ of them. Needs Route A (an API key).
 
 4. **Hide what should not be read** before sharing:
    `npx -y sellat-cli trace hide 2 5` hides steps 2 and 5 on the link (the
-   whole set each time; `--none` shows all again). A hidden step keeps its
-   place and its hash, so the chain still verifies; its content is not
-   shown. The first record and the close record cannot be hidden.
+   whole set each time, so name every step that must stay hidden: the
+   command says which ones show again; `--none` shows all again). A hidden
+   step keeps its place and its hash, so the chain still verifies; its
+   content is not shown. The first record and the close record cannot be
+   hidden.
 5. **Share it** only if the user wants it shared (rule 5): a trace is a group,
    so `npx -y sellat-cli link "Report Q3 – ACME"` gives its URL. To check it
-   without trusting Sellat: `npx -y sellat-cli trace show --out trace.json`,
-   then `npx -y sellat-verify trace trace.json --fetch`, which recomputes the
+   without trusting Sellat: `npx -y sellat-cli trace show --out trace.json`
+   (hidden steps are written as on the link: place and hash; never pass on a
+   file saved with `--with-hidden`), then
+   `npx -y sellat-verify trace trace.json --fetch`, which recomputes the
    chain and reads its date from the public network (exit 0 verified, 4
-   intact but open or not dated yet, 1 failed). `trace verify` alone checks
-   the chain, not the date.
+   intact but open or not dated yet, 3 no node reachable, 1 failed).
+   `trace verify` alone checks the chain, not the date.
 
 Be accurate: the trace shows what you **recorded**, in that order, and that
 none of it changed. It does not show that what you recorded is true, or that

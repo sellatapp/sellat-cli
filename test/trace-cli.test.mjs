@@ -13,6 +13,8 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
+import { readFileSync } from 'node:fs';
+import { fromJsonl, recordHash, verifyEntries } from '../src/trace.mjs';
 
 const bin = new URL('../bin/sellat.mjs', import.meta.url).pathname;
 const TRACE = '11111111-1111-4111-8111-111111111111';
@@ -33,7 +35,10 @@ before(async () => {
       api.calls.push({ method: request.method, path: url.pathname + url.search, body });
       let answer = { status: 404, json: { error: { code: 'not_found', message: 'nope' } } };
       if (request.method === 'GET' && url.pathname === `/api/v2/traces/${TRACE}`) {
-        answer = { status: 200, json: { id: TRACE, name: 'Job', state: 'open', records: 1, keeps_originals: api.keeps, head: {}, record_list: [], next_from: null } };
+        answer = {
+          status: 200,
+          json: api.view ?? { id: TRACE, name: 'Job', state: 'open', records: 1, keeps_originals: api.keeps, hidden: api.hidden, head: {}, record_list: [], next_from: null },
+        };
       } else if (request.method === 'POST' && url.pathname === `/api/v2/traces/${TRACE}/steps`) {
         const sent = JSON.parse(body.toString('utf8'));
         answer = {
@@ -45,7 +50,15 @@ before(async () => {
             record: { action_type: sent.action_type, outcome: 'success', prev_hash: 'a'.repeat(64) },
             record_sha256: 'b'.repeat(64),
             proof_id: 'p3',
-            file: sent.file ? { id: 'file-1', name: sent.file.name, hash: sent.file.hash, ...(api.inCustody ? { original: { size_bytes: 5 } } : {}) } : null,
+            file: sent.file
+              ? {
+                  id: 'file-1',
+                  name: sent.file.name,
+                  hash: sent.file.hash,
+                  ...(api.inCustody ? { original: { size_bytes: 5 } } : {}),
+                  ...(api.sealLost ? { qualified: { state: 'not_issued', code: 'payment_required', message: 'No seal left.' } } : {}),
+                }
+              : null,
             ...(api.replayed ? { replayed: true } : {}),
           },
         };
@@ -72,7 +85,7 @@ before(async () => {
 after(() => server.close());
 
 beforeEach(() => {
-  api = { calls: [], keeps: false, replayed: false, inCustody: false, custodyDown: false };
+  api = { calls: [], keeps: false, replayed: false, inCustody: false, custodyDown: false, hidden: [], view: null, sealLost: false };
 });
 
 function run(...args) {
@@ -170,16 +183,27 @@ test('flags that cannot mean anything are refused before anything is sent', asyn
   assert.equal(api.calls.length, 0);
 });
 
+const hideBodies = () => api.calls.filter((call) => call.method === 'POST' && call.path.endsWith('/hidden')).map((call) => JSON.parse(call.body.toString('utf8')));
+
 test('trace hide sends the whole set of positions; --none sends none', async () => {
   const some = await run('trace', 'hide', '2', '5');
   assert.equal(some.status, 0, some.stderr);
-  assert.deepEqual(JSON.parse(api.calls[0].body.toString('utf8')), { sequences: [2, 5] });
+  assert.deepEqual(hideBodies()[0], { sequences: [2, 5] });
   assert.match(some.stdout, /Hiding is not erasing/);
   const none = await run('trace', 'hide', '--none');
-  assert.deepEqual(JSON.parse(api.calls[1].body.toString('utf8')), { sequences: [] });
+  assert.deepEqual(hideBodies()[1], { sequences: [] });
   assert.match(none.stdout, /the link shows every record/);
-  assert.equal((await run('trace', 'hide')).status, 1);
-  assert.equal((await run('trace', 'hide', 'two')).status, 1);
+  for (const bad of [[], ['two'], [''], [' '], ['0x10'], ['1e1']]) {
+    assert.equal((await run('trace', 'hide', ...bad)).status, 1, JSON.stringify(bad));
+  }
+  assert.equal(hideBodies().length, 2);
+});
+
+test('trace hide says which steps show again, since the list replaces the previous one', async () => {
+  api.hidden = [2, 5];
+  const out = await run('trace', 'hide', '7');
+  assert.equal(out.status, 0, out.stderr);
+  assert.match(out.stdout, /records 2, 5 show again in full on the link/);
 });
 
 test('linking a trace says that every record becomes visible, not only names', async () => {
@@ -193,3 +217,61 @@ test('the token is never printed', async () => {
   const out = await run(...STEP, '--file', scratchFile(), '--store', '--json');
   assert.ok(!out.stdout.includes('sellat_test') && !out.stderr.includes('sellat_test'));
 });
+
+// --- Second independent review (2026-12-02) -------------------------------------
+
+test('with --json the custody notice still comes, on stderr, before the step is sent', async () => {
+  api.keeps = true;
+  const out = await run(...STEP, '--file', scratchFile('json'), '--json');
+  assert.equal(out.status, 0, out.stderr);
+  assert.match(out.stderr, /the original will be uploaded/);
+  assert.doesNotThrow(() => JSON.parse(out.stdout));
+});
+
+test('a step whose file seal was not issued exits 3 and says how to add it', async () => {
+  api.sealLost = true;
+  const out = await run(...STEP, '--hash', 'a'.repeat(64), '--qualified');
+  assert.equal(out.status, 3);
+  assert.match(out.stderr, /qualified seal was not issued \(payment_required\)/);
+  assert.match(out.stderr, /sellat seal file-1/);
+});
+
+test('trace verify: a file that is not there is a usage error (2), a file that is not a trace fails (1)', async () => {
+  assert.equal((await run('trace', 'verify', '/nowhere/trace.json')).status, 2);
+  assert.equal((await run('trace', 'verify', scratchFile('not json'))).status, 1);
+});
+
+test('trace show --out writes the steps hidden on the link as the link does; --with-hidden keeps them', async () => {
+  const records = fromJsonl(readFileSync(new URL('./fixtures/closed-trace.jsonl', import.meta.url), 'utf8'));
+  const rows = records.map((record, sequence) => ({ sequence, record, record_sha256: recordHash(record), proof_id: `p${sequence}` }));
+  api.view = {
+    id: TRACE,
+    name: 'Job',
+    state: 'closed',
+    records: rows.length,
+    hidden: [2],
+    head: { sequence: 4, record_sha256: rows[4].record_sha256 },
+    record_list: rows,
+    next_from: null,
+  };
+  const dir = mkdtempSync(join(tmpdir(), 'sellat-cli-show-'));
+  const shared = join(dir, 'trace.json');
+  const out = await run('trace', 'show', '--out', shared);
+  assert.equal(out.status, 0, out.stderr);
+  const saved = JSON.parse(readFileSync(shared, 'utf8'));
+  assert.deepEqual(saved.entries[2], { withheld: { sequence_number: 2, record_sha256: rows[2].record_sha256 } });
+  assert.ok(!readFileSync(shared, 'utf8').includes(records[2].nonce));
+  assert.equal(verifyEntries(saved.entries).integrity, 'intact');
+  assert.match(out.stdout, /steps 2 written as on the link/);
+
+  const full = join(dir, 'full.json');
+  const mine = await run('trace', 'show', '--out', full, '--with-hidden');
+  assert.equal(mine.status, 0, mine.stderr);
+  assert.ok('record' in JSON.parse(readFileSync(full, 'utf8')).entries[2]);
+  assert.match(mine.stdout, /keep this file to yourself/);
+
+  const lines = await run('trace', 'show', '--out', join(dir, 'trace.jsonl'));
+  assert.equal(lines.status, 1);
+  assert.match(lines.stderr, /a \.jsonl cannot hide them/);
+});
+

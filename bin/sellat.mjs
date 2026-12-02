@@ -29,10 +29,11 @@ Usage:
                     [--file <path> | --hash <sha256>] [--name <name>] [--outcome <o>] [--phase <p>]
                     [--model <id>] [--input-hash <sha256>] [--idempotency-key <k>] [--qualified] [--store | --no-store]
   sellat trace end [<trace-id>] [--qualified]   the close record; --qualified seals it (one seal, the whole trace)
-  sellat trace show [<trace-id>] [--out <trace.json>]   records, checked on this machine; --out saves them with their proof ids
-  sellat trace hide <n> [<n>...] | --none [<trace-id>]   which steps the link hides (the whole set, replaced)
+  sellat trace show [<trace-id>] [--out <trace.json>] [--with-hidden]   records, checked on this machine; --out saves them
+                                          with their proof ids, hidden steps as on the link (--with-hidden: in full, for you only)
+  sellat trace hide <n> [<n>...] | --none [<trace-id>]   which steps the link hides (the whole set, replaced; says what shows again)
   sellat trace verify <file>              check an exported trace offline (.jsonl, or a link's trace.json)
-                                          exit 0 closed and intact · 4 intact but open · 1 broken
+                                          exit 0 closed and intact · 4 intact but open · 1 broken · 2 file not found
 
 The file is hashed locally and its bytes never leave your machine, unless you
 ask for custody: "--store", "original put", or a trace opened with "--store",
@@ -96,6 +97,7 @@ const { values, positionals } = parseArgs({
     store: { type: 'boolean' },
     'no-store': { type: 'boolean' },
     none: { type: 'boolean' },
+    'with-hidden': { type: 'boolean' },
     wait: { type: 'boolean' },
     help: { type: 'boolean' },
     json: { type: 'boolean' },
@@ -128,6 +130,12 @@ if (values.help || !command) {
 function fail(message) {
   console.error(`error: ${message}`);
   process.exit(1);
+}
+
+/** `trace verify` keeps 1 for «broken», as sellat-verify does: anything that stops the check itself is 2. */
+function failUsage(message) {
+  console.error(`error: ${message}`);
+  process.exit(2);
 }
 
 function makeClient() {
@@ -279,7 +287,6 @@ function printVerdict(verdict, label) {
   }
 }
 
-/** 0 intact and closed · 2 intact but open · 1 broken. */
 /* The same codes as `sellat-verify trace`: 0 intact and closed, 4 intact but open, 1 broken. */
 const verdictCode = (verdict) => (verdict.integrity !== 'intact' ? 1 : verdict.completeness === 'closed' ? 0 : 4);
 
@@ -369,6 +376,12 @@ async function traceCommand([action, ...rest]) {
       file = { hash: values.hash.toLowerCase(), ...(values.name ? { name: values.name } : {}) };
     }
     if (file && values.qualified) file.qualified = true;
+    if (keep) {
+      // Said before anything is sent, on stderr with --json, so a script or an agent sees it too.
+      const notice = `custody   the original will be uploaded after the step is recorded${keepWhy}`;
+      if (values.json) console.error(notice);
+      else console.log(notice);
+    }
     const result = await client.traceStep(id, {
       actionType: values.type,
       actionDetail: stepDetail(),
@@ -388,7 +401,6 @@ async function traceCommand([action, ...rest]) {
       if (!result.file?.id) {
         storeProblem = 'the step is recorded, but the server named no file to keep the original under.';
       } else {
-        if (!values.json) console.log(`custody   uploading the original${keepWhy}`);
         try {
           stored = await client.putOriginal(result.file.id, bytes, { contentType: file.mime_type });
         } catch (error) {
@@ -407,6 +419,12 @@ async function traceCommand([action, ...rest]) {
       if (result.file) console.log(`file      ${result.file.id}  ${result.file.name ?? ''}`);
       if (stored || alreadyKept) console.log(`original  in custody (${(stored ?? result.file).original?.size_bytes ?? file?.size ?? '?'} bytes)`);
       else if (values.file && !keep) console.log('original  stays on this machine: its bytes were not sent. Keep it exactly as it is.');
+    }
+    const seal = result.file?.qualified;
+    if (seal?.state === 'not_issued') {
+      // The step and the file's proof exist; only the seal did not come out.
+      console.error(`warning: the step is recorded, but the file's qualified seal was not issued (${seal.code}): ${seal.message} — "sellat seal ${result.file.id}" when there is a seal to spend.`);
+      process.exitCode = 3;
     }
     if (storeProblem) {
       console.error(`warning: ${storeProblem}`);
@@ -429,12 +447,24 @@ async function traceCommand([action, ...rest]) {
       }
     }
     if (verdict.integrity !== 'intact') process.exitCode = 1;
+    else if (verdict.completeness !== 'closed') {
+      // The server said it closed the trace, and the records read back say otherwise.
+      console.error('warning: the trace read back has no close record.');
+      process.exitCode = 1;
+    }
   } else if (action === 'show') {
     const { view, rows, verdict } = await fetchAndCheck(client, traceIdFrom(rest[0]));
     // A chain that does not hold is never written to disk as if it were evidence.
     const writes = values.out && verdict.integrity === 'intact';
+    // The file is what gets passed on: a step hidden on the link stays hidden in it, unless the
+    // owner asks for the full copy. A .jsonl has no way to hide one (second review, R4).
+    const hiddenNow = new Set(view.hidden ?? []);
+    const withhold = values['with-hidden'] ? new Set() : hiddenNow;
+    if (writes && values.out.endsWith('.jsonl') && withhold.size) {
+      fail(`${hiddenNow.size} step(s) are hidden on the link and a .jsonl cannot hide them: save as .json, or add --with-hidden for a full copy you keep to yourself.`);
+    }
     if (writes) {
-      writeFileSync(values.out, values.out.endsWith('.jsonl') ? toJsonl(rows) : toExport(view, rows));
+      writeFileSync(values.out, values.out.endsWith('.jsonl') ? toJsonl(rows) : toExport(view, rows, withhold));
     }
     if (values.json) {
       console.log(JSON.stringify({ ...view, record_list: rows, next_from: null, checked_here: verdict }, null, 2));
@@ -452,7 +482,11 @@ async function traceCommand([action, ...rest]) {
       printVerdict(verdict, 'checked  ');
       console.log('          (every hash recomputed here. This shows the records are consistent, not when they existed:');
       console.log('           for the date, save it with --out trace.json and run: npx sellat-verify trace trace.json --fetch)');
-      if (writes) console.log(`saved     ${values.out}`);
+      if (writes) {
+        console.log(`saved     ${values.out}`);
+        if (withhold.size) console.log(`          steps ${[...withhold].join(', ')} written as on the link: place and hash, no content. --with-hidden keeps them, for you only.`);
+        else if (hiddenNow.size) console.log(`          with steps ${[...hiddenNow].join(', ')} in full, though the link hides them: keep this file to yourself.`);
+      }
       else if (values.out) console.log(`not saved ${values.out}: the chain does not hold.`);
     }
     if (verdict.integrity !== 'intact') process.exitCode = 1;
@@ -463,22 +497,35 @@ async function traceCommand([action, ...rest]) {
     if (values.none ? numbers.length > 0 : numbers.length === 0) {
       fail('trace hide needs the positions of the steps to hide (as "trace show" numbers them), or --none to show them all again.');
     }
+    if (!numbers.every((value) => /^\d{1,9}$/.test(value))) fail('trace hide takes record positions: whole numbers, as "trace show" numbers them.');
     const sequences = numbers.map((value) => Number(value));
-    if (!sequences.every((value) => Number.isSafeInteger(value) && value >= 0)) fail('trace hide takes record positions: whole numbers.');
+    // The set is replaced, so what was hidden and is not named here shows again: said, not implied.
+    const before = new Set((await client.trace(id, { limit: 1 })).hidden ?? []);
     const result = await client.hideTraceSteps(id, sequences);
-    if (values.json) console.log(JSON.stringify(result, null, 2));
-    else if (result.hidden.length) {
-      console.log(`hidden    records ${result.hidden.join(', ')} — on the link they show as a hidden record: place and hash, no content.`);
-      console.log('          Hiding is not erasing: the records stay in the chain.');
-    } else console.log('hidden    none: the link shows every record.');
+    const shownAgain = [...before].filter((sequence) => !result.hidden.includes(sequence));
+    if (values.json) console.log(JSON.stringify({ ...result, shown_again: shownAgain }, null, 2));
+    else {
+      if (result.hidden.length) {
+        console.log(`hidden    records ${result.hidden.join(', ')} — on the link they show as a hidden record: place and hash, no content.`);
+        console.log('          Hiding is not erasing: the records stay in the chain.');
+      } else console.log('hidden    none: the link shows every record.');
+      if (shownAgain.length) console.log(`shown     records ${shownAgain.join(', ')} show again in full on the link: the list replaces the previous one.`);
+    }
   } else if (action === 'verify') {
     const [path] = rest;
-    if (!path) fail('trace verify needs a file: the trace.json of "sellat trace show --out" or of a shared link, or a .jsonl of records.');
+    if (!path) failUsage('trace verify needs a file: the trace.json of "sellat trace show --out" or of a shared link, or a .jsonl of records.');
+    let raw;
+    try {
+      raw = readFileSync(path, 'utf8');
+    } catch (error) {
+      failUsage(`could not open ${path}: ${error.code ?? error.message}`);
+    }
     let entries;
     try {
-      ({ entries } = readTraceFile(readFileSync(path, 'utf8')));
+      ({ entries } = readTraceFile(raw));
     } catch (error) {
-      fail(`could not read ${path}: ${error.message}`);
+      // Read, but not a trace: that is a failed check, not a usage error.
+      fail(`${path} is not a trace: ${error.message}`);
     }
     const verdict = verifyEntries(entries);
     if (values.json) console.log(JSON.stringify(verdict, null, 2));
