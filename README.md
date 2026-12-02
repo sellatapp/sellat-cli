@@ -165,9 +165,10 @@ package. A group is what the Sellat dashboard calls an evidence file
 
 A group shows each step; it cannot show that none is missing, nor their order
 within one anchoring slot. A **trace** can: each record carries the SHA-256 of
-the one before it, so no step can be changed, removed or reordered without
-the chain showing it, and `trace end` writes a close record that commits to
-all of them. Without that close record, the end of a trace cannot be checked,
+the one before it and is dated on a public network within minutes. From then
+on no step can be changed, removed or reordered without it showing — a
+rewritten trace would carry later dates — and `trace end` writes a close
+record that commits to all of them. Without that close record, the end of a trace cannot be checked,
 and every verifier says so.
 
 ```console

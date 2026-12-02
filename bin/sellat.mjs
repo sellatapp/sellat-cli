@@ -51,9 +51,10 @@ shown with it, is not part of the proof, and stamping the same file again
 with another --note replaces it.
 
 A trace is a group whose records are chained: each record carries the
-SHA-256 of the one before it, so no step can be changed, removed or reordered
-without it showing, and "trace end" writes a close record that commits to all
-of them. The records follow the IETF draft «Agent Audit Trail» (-09):
+SHA-256 of the one before it and is dated on a public network within
+minutes. From then on no step can be changed, removed or reordered without
+it showing: a rewritten trace would carry later dates. "trace end" writes a
+close record that commits to all of them. The records follow the IETF draft «Agent Audit Trail» (-09):
 --type is one of tool_call, tool_response, decision, delegation, escalation,
 error, with the --detail keys that type requires (decision: decision_type;
 tool_call: tool_name, parameters_hash; …). Use --detail-json for numbers and
