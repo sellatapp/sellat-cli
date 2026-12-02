@@ -18,6 +18,10 @@
  *   GET    /api/v2/proofs/:id/original          download it
  *   DELETE /api/v2/proofs/:id/original          end custody; the proof is untouched
  *   GET    /api/v2/account                      seals, custody, today's budget
+ *   POST   /api/v2/traces                       open a trace (a chained group): its genesis record
+ *   POST   /api/v2/traces/:id/steps             one step, chained to the one before, with or without a file
+ *   POST   /api/v2/traces/:id/close             the close record; the trace takes no more
+ *   GET    /api/v2/traces/:id                   the trace, every record, the server's verdict
  *
  * Proofs are batched in a Merkle tree and anchored on Polygon within
  * minutes; every batch root is also attested on Bitcoin through
@@ -113,6 +117,7 @@ export function createClient({
   }
 
   const proofPath = (id) => `/api/v2/proofs/${encodeURIComponent(id)}`;
+  const tracePath = (id) => `/api/v2/traces/${encodeURIComponent(id)}`;
   const groupPath = (id) => `/api/v2/groups/${encodeURIComponent(id)}`;
 
   return {
@@ -218,6 +223,55 @@ export function createClient({
     /** Plan, seals remaining, custody usage, today's proof budget. */
     account() {
       return request('GET', '/api/v2/account');
+    },
+
+    /**
+     * Open a trace: a new group whose records are chained, each one carrying
+     * the hash of the one before it, so none can be changed, removed or
+     * reordered unnoticed. `agentVersion` is required; `agentId` (a URI) and
+     * `principal` ({ principal_type, principal_id, authority_ref }) are what
+     * the agent declares about itself — shown as declared, not checked. Free.
+     */
+    openTrace({ name, agentVersion, agentId, principal }) {
+      return request('POST', '/api/v2/traces', {
+        body: {
+          name,
+          agent_version: agentVersion,
+          ...(agentId !== undefined ? { agent_id: agentId } : {}),
+          ...(principal !== undefined ? { principal } : {}),
+        },
+      });
+    },
+
+    /**
+     * One step. `actionType` is required: tool_call, tool_response, decision,
+     * delegation, escalation or error, each with the `actionDetail` keys the
+     * draft requires. `file` ({ hash, name?, size?, mime_type?, qualified? })
+     * creates the file's own proof first; only its hash is sent.
+     */
+    traceStep(id, { actionType, actionDetail, outcome, recordPhase, inputHash, modelId, file, idempotencyKey }) {
+      return request('POST', `${tracePath(id)}/steps`, {
+        body: {
+          action_type: actionType,
+          action_detail: actionDetail,
+          ...(outcome !== undefined ? { outcome } : {}),
+          ...(recordPhase !== undefined ? { record_phase: recordPhase } : {}),
+          ...(inputHash !== undefined ? { input_hash: inputHash } : {}),
+          ...(modelId !== undefined ? { model_id: modelId } : {}),
+          ...(file !== undefined ? { file } : {}),
+        },
+        headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
+      });
+    },
+
+    /** The close record: it commits to every record before it. Closing twice is harmless. */
+    closeTrace(id) {
+      return request('POST', `${tracePath(id)}/close`);
+    },
+
+    /** The trace, every record as it was hashed, and the server's verdict. */
+    trace(id) {
+      return request('GET', tracePath(id));
     },
   };
 }

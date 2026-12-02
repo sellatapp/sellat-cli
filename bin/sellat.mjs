@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createClient, isAnchored, isFailed, SellatApiError } from '../src/api.mjs';
+import { fromJsonl, toJsonl, verifyRecords, verifyTraceView } from '../src/trace.mjs';
 import { fileSize, mimeTypeFor, nameFromFilename, sha256File } from '../src/hash.mjs';
 
 const HELP = `sellat — proof of existence from your terminal (https://sellat.app)
@@ -22,6 +23,15 @@ Usage:
   sellat original put <id> <file>         keep the original in custody (sends the bytes)
   sellat original delete <id>             end custody; the proof is untouched
 
+  sellat trace start <name> --agent-version <v> [--agent-id <uri>] [--id-only]
+  sellat trace step [<trace-id>] --type <action_type> [--detail key=value]... [--detail-json <json>]
+                    [--file <path> | --hash <sha256>] [--name <name>] [--outcome <o>] [--phase <p>]
+                    [--model <id>] [--input-hash <sha256>] [--idempotency-key <k>] [--qualified]
+  sellat trace end [<trace-id>]           the close record; the trace takes no more
+  sellat trace show [<trace-id>] [--out <file.jsonl>]   records, checked on this machine
+  sellat trace verify <file.jsonl>        check an exported trace, offline
+                                          exit 0 closed and intact · 2 intact but open · 1 broken
+
 The file is hashed locally; only its SHA-256 leaves your machine. The one
 exception is "--store" / "original put", which you ask for explicitly.
 
@@ -33,6 +43,15 @@ each step's name and note. <group> is the name you used, or the group's id.
 --note is one optional line about the file (up to 200 characters); it is
 shown with it, is not part of the proof, and stamping the same file again
 with another --note replaces it.
+
+A trace is a group whose records are chained: each record carries the
+SHA-256 of the one before it, so no step can be changed, removed or reordered
+without it showing, and "trace end" writes a close record that commits to all
+of them. The records follow the IETF draft «Agent Audit Trail» (-09):
+--type is one of tool_call, tool_response, decision, delegation, escalation,
+error, with the --detail keys that type requires (decision: decision_type;
+tool_call: tool_name, parameters_hash; …). Use --detail-json for numbers and
+booleans. <trace-id> defaults to $SELLAT_TRACE_ID.
 
 Add --json to any command to get the API's answer as is.
 
@@ -61,6 +80,21 @@ const { values, positionals } = parseArgs({
     wait: { type: 'boolean' },
     help: { type: 'boolean' },
     json: { type: 'boolean' },
+    'agent-version': { type: 'string' },
+    'agent-id': { type: 'string' },
+    'principal-type': { type: 'string' },
+    'principal-id': { type: 'string' },
+    'authority-ref': { type: 'string' },
+    'id-only': { type: 'boolean' },
+    type: { type: 'string' },
+    detail: { type: 'string', multiple: true },
+    'detail-json': { type: 'string' },
+    outcome: { type: 'string' },
+    phase: { type: 'string' },
+    file: { type: 'string' },
+    model: { type: 'string' },
+    'input-hash': { type: 'string' },
+    'idempotency-key': { type: 'string' },
   },
   allowPositionals: true,
 });
@@ -177,6 +211,147 @@ function save(result, fallbackName) {
   const out = values.out ?? result.fileName ?? fallbackName;
   writeFileSync(out, result.bytes);
   console.log(`saved     ${out} (${result.bytes.length} bytes)`);
+}
+
+// --- Traces ----------------------------------------------------------------
+
+function traceIdFrom(ref) {
+  const id = ref ?? process.env.SELLAT_TRACE_ID;
+  if (!id) fail('this needs a <trace-id>, or SELLAT_TRACE_ID set to one.');
+  return id;
+}
+
+function stepDetail() {
+  let detail = {};
+  if (values['detail-json'] !== undefined) {
+    try {
+      detail = JSON.parse(values['detail-json']);
+    } catch {
+      fail('--detail-json must be a JSON object.');
+    }
+    if (typeof detail !== 'object' || detail === null || Array.isArray(detail)) fail('--detail-json must be a JSON object.');
+  }
+  for (const entry of values.detail ?? []) {
+    const eq = entry.indexOf('=');
+    if (eq < 1) fail(`--detail expects key=value, got "${entry}"`);
+    detail[entry.slice(0, eq)] = entry.slice(eq + 1);
+  }
+  return detail;
+}
+
+const VERDICT_WORDS = {
+  intact: { closed: 'chain intact · closed', open: 'chain intact · open: without a close record nobody can tell whether records are missing at the end' },
+};
+
+function printVerdict(verdict, label) {
+  if (verdict.integrity === 'intact') {
+    console.log(`${label} ${VERDICT_WORDS.intact[verdict.completeness]} (${verdict.records} records)`);
+  } else {
+    console.log(`${label} BROKEN at record ${verdict.firstBroken.index}: ${verdict.firstBroken.problem}`);
+  }
+}
+
+function printTrace(view) {
+  console.log(`trace     ${view.id}`);
+  console.log(`name      ${view.name}`);
+  console.log(`state     ${view.state} · ${view.records} records`);
+  const declared = view.declared_by_agent ?? {};
+  console.log(`agent     ${declared.agent_id ?? ''} ${declared.agent_version ?? ''}  (declared by the agent)`);
+  console.log(`head      ${short(view.head?.record_sha256)}`);
+}
+
+async function traceCommand([action, ...rest]) {
+  const client = makeClient();
+  if (action === 'start') {
+    const [name] = rest;
+    if (!name) fail('trace start needs a <name>: how the trace shows on its link.');
+    if (!values['agent-version']) fail('trace start needs --agent-version (a semantic version, e.g. 1.0.0).');
+    const principal =
+      values['principal-type'] || values['principal-id']
+        ? { principal_type: values['principal-type'], principal_id: values['principal-id'], authority_ref: values['authority-ref'] ?? null }
+        : undefined;
+    const view = await client.openTrace({ name, agentVersion: values['agent-version'], agentId: values['agent-id'], principal });
+    if (values['id-only']) console.log(view.id);
+    else if (values.json) console.log(JSON.stringify(view, null, 2));
+    else {
+      printTrace(view);
+      console.log(`\nNext: export SELLAT_TRACE_ID=${view.id}`);
+    }
+  } else if (action === 'step') {
+    const id = traceIdFrom(rest[0]);
+    if (!values.type) fail('trace step needs --type: tool_call, tool_response, decision, delegation, escalation or error.');
+    let file;
+    if (values.file) {
+      const hash = await sha256File(values.file);
+      file = { hash, name: values.name ?? nameFromFilename(basename(values.file)), size: fileSize(values.file), mime_type: mimeTypeFor(values.file) };
+      if (!values.json) console.log(`sha256    ${hash}  (computed locally — the file was not uploaded)`);
+    } else if (values.hash) {
+      file = { hash: values.hash.toLowerCase(), ...(values.name ? { name: values.name } : {}) };
+    }
+    if (file && values.qualified) file.qualified = true;
+    const result = await client.traceStep(id, {
+      actionType: values.type,
+      actionDetail: stepDetail(),
+      outcome: values.outcome,
+      recordPhase: values.phase,
+      modelId: values.model,
+      inputHash: values['input-hash'],
+      file,
+      idempotencyKey: values['idempotency-key'],
+    });
+    if (values.json) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(`record    #${result.sequence} ${result.record.action_type} · ${result.record.outcome}${result.replayed ? ' (already recorded)' : ''}`);
+      console.log(`hash      ${result.record_sha256}`);
+      console.log(`after     ${short(result.record.prev_hash)}`);
+      if (result.file) console.log(`file      ${result.file.id}  ${result.file.name ?? ''}`);
+    }
+  } else if (action === 'end') {
+    const view = await client.closeTrace(traceIdFrom(rest[0]));
+    if (values.json) console.log(JSON.stringify(view, null, 2));
+    else {
+      printTrace(view);
+      printVerdict(verifyTraceView(view), 'checked  ');
+    }
+  } else if (action === 'show') {
+    const view = await client.trace(traceIdFrom(rest[0]));
+    const verdict = verifyTraceView(view);
+    if (values.out) {
+      writeFileSync(values.out, toJsonl(view));
+    }
+    if (values.json) {
+      console.log(JSON.stringify({ ...view, checked_here: verdict }, null, 2));
+      return;
+    }
+    printTrace(view);
+    console.log('');
+    for (const row of view.record_list ?? []) {
+      const r = row.record;
+      const what = r.action_type === 'lifecycle' ? r.action_detail.event : `${r.action_type} · ${r.outcome}`;
+      console.log(`#${String(row.sequence).padEnd(4)} ${r.timestamp}  ${what}${r.output_hash ? `  file ${short(r.output_hash)}` : ''}`);
+    }
+    console.log('');
+    printVerdict(verdict, 'checked  ');
+    console.log('          (recomputed here from the records; each record\'s date is its own proof: sellat status <proof_id>)');
+    if (values.out) console.log(`saved     ${values.out}`);
+  } else if (action === 'verify') {
+    const [path] = rest;
+    if (!path) fail('trace verify needs a <file.jsonl>, as written by: sellat trace show <id> --out <file.jsonl>');
+    let records;
+    try {
+      records = fromJsonl(readFileSync(path, 'utf8'));
+    } catch (error) {
+      fail(`could not read ${path}: ${error.message}`);
+    }
+    const verdict = verifyRecords(records);
+    if (values.json) console.log(JSON.stringify(verdict, null, 2));
+    else printVerdict(verdict, 'checked  ');
+    // 0: intact and closed · 2: intact but open (the tail cannot be checked) · 1: broken.
+    process.exit(verdict.integrity !== 'intact' ? 1 : verdict.completeness === 'closed' ? 0 : 2);
+  } else {
+    fail('trace needs: start | step | end | show | verify. See: sellat --help');
+  }
 }
 
 try {
@@ -324,6 +499,8 @@ try {
     } else {
       fail('original needs: put <id> <file> | get <id> | delete <id>.');
     }
+  } else if (command === 'trace') {
+    await traceCommand(args);
   } else {
     fail(`unknown command "${command}". See: sellat --help`);
   }

@@ -6,7 +6,7 @@ compatibility: Requires Node.js 18.11+ and network access to sellat.app. The pay
 metadata:
   author: sellat
   homepage: https://sellat.app/developers
-  version: "1.1.0"
+  version: "1.2.0"
 ---
 
 # Sellat: proof that exact data existed at a time
@@ -151,6 +151,62 @@ Be accurate about what the file shows:
 
 `npx -y sellat-cli groups` lists the account's groups and their links;
 `npx -y sellat-cli list --group "Report Q3 – ACME"` lists one group's proofs.
+
+## A job that must hold together: a trace
+
+Use a trace instead of a group when the person reviewing the job must be able
+to tell that **no step is missing and the order is right** — work you were
+delegated for a client, an audit, anything someone may dispute. Each record
+carries the SHA-256 of the one before it, and the close record commits to all
+of them. Needs Route A (an API key).
+
+1. **Open it once**, at the start, and keep its id:
+
+   ```bash
+   export SELLAT_TRACE_ID=$(npx -y sellat-cli trace start "Report Q3 – ACME" --agent-version 1.0.0 --id-only)
+   ```
+
+   `--agent-version` is required (your own version, semver). Add
+   `--agent-id urn:agent:<something stable>` if you have a stable name. Never
+   invent a principal: leave `--principal-*` out unless the user gave you one.
+2. **Record each step when it happens**, with the type that matches what you
+   did. `--type` is required and must be true:
+
+   | You… | `--type` | required `--detail` |
+   |---|---|---|
+   | called a tool or API | `tool_call` | `tool_name`, `parameters_hash` |
+   | got its answer | `tool_response` | `tool_name`, `response_hash`, `parent_call_id` |
+   | decided or produced something | `decision` | `decision_type` |
+   | handed work to another agent | `delegation` | `delegate_agent_id`, `delegate_trust_level`, `task_description_hash` |
+   | asked a human | `escalation` | `escalation_reason`, `escalation_target` |
+   | hit an error | `error` | `error_code`, `error_message`, `error_category`, `recoverable` (use `--detail-json`) |
+
+   ```bash
+   npx -y sellat-cli trace step --type decision --detail decision_type=generate --file ./report.pdf --idempotency-key step-3
+   ```
+
+   `--file` hashes the file locally and creates its own proof; only the hash
+   travels. Hashes in `--detail` are SHA-256 of what you sent or received,
+   never the content itself. Use `--idempotency-key` so a retry does not
+   write the step twice. A denial or an escalation must be recorded
+   **before** acting, with `--phase pre_execution` — and only if that is
+   really when you record it.
+3. **Close it** when the job is done. Without the close record nobody can
+   tell whether steps are missing at the end, and every verifier says so:
+
+   ```bash
+   npx -y sellat-cli trace end
+   ```
+
+4. **Share it** only if the user wants it shared (rule 5): a trace is a group,
+   so `npx -y sellat-cli link "Report Q3 – ACME"` gives its URL. To check it
+   without trusting Sellat: `trace show --out trace.jsonl`, then
+   `trace verify trace.jsonl` (exit 0 closed and intact, 2 open, 1 broken).
+
+Be accurate: the trace shows what you **recorded**, in that order, and that
+none of it changed. It does not show that what you recorded is true, or that
+you recorded everything you did. The records follow the IETF draft «Agent
+Audit Trail»; never call the trace «compliant» or «certified» to it.
 
 ## Sealing an agent's own records
 

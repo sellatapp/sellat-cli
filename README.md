@@ -157,9 +157,48 @@ package. A group is what the Sellat dashboard calls an evidence file
 - **Order.** The link orders steps by the date of their anchor. A free
   account anchors every four hours, so steps stamped within the same slot
   share one proven date and their order is not proven. If the order matters,
-  put the previous step's SHA-256 inside the next step's file.
+  use a trace (below).
 - A proof is in one group; stamping the same bytes again with another
   `--group` moves it.
+
+## A job that must hold together: a trace
+
+A group shows each step; it cannot show that none is missing, nor their order
+within one anchoring slot. A **trace** can: each record carries the SHA-256 of
+the one before it, so no step can be changed, removed or reordered without
+the chain showing it, and `trace end` writes a close record that commits to
+all of them. Without that close record, the end of a trace cannot be checked,
+and every verifier says so.
+
+```console
+$ export SELLAT_TRACE_ID=$(sellat trace start "Report Q3 – ACME" --agent-version 1.4.0 --id-only)
+$ sellat trace step --type tool_call --detail tool_name=crm_export --detail parameters_hash=<sha256>
+$ sellat trace step --type decision --detail decision_type=generate --file report.pdf
+$ sellat trace end
+$ sellat trace show --out report-q3.jsonl
+checked   chain intact · closed (4 records)
+$ sellat trace verify report-q3.jsonl      # offline, no account, no Sellat
+```
+
+- The records follow the IETF Internet-Draft **Agent Audit Trail**
+  (`draft-sharif-agent-audit-trail-09`): its fields, its `prev_hash` over
+  RFC 8785 (JCS) JSON, its genesis and close records. It is a draft, not a
+  standard, and Sellat does not sign records yet (the draft asks an
+  independent recorder to).
+- `--type` is required: `tool_call`, `tool_response`, `decision`,
+  `delegation`, `escalation` or `error`, each with the `--detail` keys the
+  draft requires. Use `--detail-json` for numbers and booleans.
+- `--file` hashes the file here and creates its own proof; only the hash is
+  sent, and it goes into the record as `output_hash`.
+- Each record is anchored by its own proof, at your plan's speed. `trace show`
+  and `trace verify` recompute every hash on your machine; they do not trust
+  the server's verdict. `trace verify` exits 0 when the trace is intact and
+  closed, 2 when it is intact but open, 1 when it is broken.
+- What the agent says about itself (`--agent-id`, `--principal-*`) is shown
+  as declared: Sellat cannot check it. The trace is a group, so
+  `sellat link "<name>"` shares it like any other.
+- Opening and closing are free; each step counts against a daily step budget
+  the size of your proof budget.
 
 ## What a stamp claims
 
