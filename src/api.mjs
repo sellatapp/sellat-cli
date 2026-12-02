@@ -230,13 +230,17 @@ export function createClient({
      * the hash of the one before it, so none can be changed, removed or
      * reordered unnoticed. `agentVersion` is required; `agentId` (a URI) and
      * `principal` ({ principal_type, principal_id, authority_ref }) are what
-     * the agent declares about itself — shown as declared, not checked. Free.
+     * the agent declares about itself — shown as declared, not checked.
+     * `keepOriginals: true` is the account's choice to keep every step's
+     * original in custody; the client then uploads each file after its step
+     * (`putOriginal`). Free.
      */
-    openTrace({ name, agentVersion, agentId, principal }) {
+    openTrace({ name, agentVersion, agentId, principal, keepOriginals }) {
       return request('POST', '/api/v2/traces', {
         body: {
           name,
           agent_version: agentVersion,
+          ...(keepOriginals ? { keep_originals: true } : {}),
           ...(agentId !== undefined ? { agent_id: agentId } : {}),
           ...(principal !== undefined ? { principal } : {}),
         },

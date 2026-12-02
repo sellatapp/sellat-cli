@@ -157,3 +157,18 @@ test('trace verify needs no account: it runs with no token at all', async () => 
   const out = execFileSync(process.execPath, [new URL('../bin/sellat.mjs', import.meta.url).pathname, 'trace', 'verify', file], { env, encoding: 'utf8' });
   assert.match(out, /chain intact · closed \(5 records\)/);
 });
+
+test('openTrace asks to keep originals only when told to', async () => {
+  const bodies = [];
+  const client = createClient({
+    token: 't',
+    fetchImpl: async (url, options) => {
+      bodies.push(JSON.parse(options.body));
+      return new Response(JSON.stringify({ id: 'tr' }), { status: 201 });
+    },
+  });
+  await client.openTrace({ name: 'A', agentVersion: '1.0.0', keepOriginals: true });
+  await client.openTrace({ name: 'B', agentVersion: '1.0.0' });
+  assert.equal(bodies[0].keep_originals, true);
+  assert.equal('keep_originals' in bodies[1], false);
+});

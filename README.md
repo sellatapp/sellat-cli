@@ -190,6 +190,12 @@ $ sellat trace verify report-q3.jsonl      # offline, no account, no Sellat
   draft requires. Use `--detail-json` for numbers and booleans.
 - `--file` hashes the file here and creates its own proof; only the hash is
   sent, and it goes into the record as `output_hash`.
+- **Keep the exact original.** A proof covers the bytes that were hashed; a
+  log that keeps growing or a document edited later is no longer them.
+  `trace start --store` keeps every step's original in Sellat's custody
+  (encrypted, re-checked on download), `trace step --store` one step's. Without
+  custody, seal a frozen copy and never touch it. Exit code 3: the step was
+  recorded but its original was not kept.
 - Each record is anchored by its own proof, at your plan's speed. `trace show`
   and `trace verify` recompute every hash on your machine; they do not trust
   the server's verdict. `trace verify` exits 0 when the trace is intact and

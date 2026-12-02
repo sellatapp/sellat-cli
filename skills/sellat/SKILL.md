@@ -41,6 +41,32 @@ Say this accurately to the user; never overstate it.
    of each of its proofs to anyone who has the URL. Run it only when the user
    asked for a link or agreed to share, and never put in a `--name`, a
    `--group` or a `--note` anything the user would not show.
+6. **A proof is worth only as much as the exact original.** It covers the
+   bytes that were hashed, nothing else: whoever checks it later needs those
+   same bytes. Never delete or change a file after sealing it, and tell the
+   user where it is. See «Keep the exact original» below.
+
+## Keep the exact original
+
+Some evidence stops being the same the moment after it is sealed: a log
+keeps growing, a document gets edited again, an export is regenerated. The
+proof still shows that *those* bytes existed — but if nobody kept them, it
+shows nothing anyone can open. Before you seal something that will keep
+changing, **tell the user this in one or two plain sentences** and let them
+choose:
+
+- **Custody in Sellat** (`--store`): the exact original is kept, encrypted,
+  next to its proof, and checked against it on every download. It is the
+  one case where the file leaves the machine, so it needs the user's yes.
+  The free account includes storage; `sellat account` shows how much is left.
+- **No custody: then you guarantee the proof.** Copy the file as it is at
+  that moment to a frozen copy with a clear name (for a log:
+  `run-2026-12-02T08-00Z.log`), seal **that copy**, never modify it, and tell
+  the user where it is kept and that it must be kept as is. Never seal a file
+  that something else is still writing to.
+
+If the user declines both, seal anyway only if they understand that the
+proof will not be checkable once the file changes, and say so in your reply.
 
 ## Route A: with a Sellat account (API key)
 
@@ -169,6 +195,9 @@ of them. Needs Route A (an API key).
    `--agent-version` is required (your own version, semver). Add
    `--agent-id urn:agent:<something stable>` if you have a stable name. Never
    invent a principal: leave `--principal-*` out unless the user gave you one.
+   Ask the user before opening it whether every step's original should be
+   kept in custody (rule 6); if yes, add `--store` here once, and every
+   `trace step --file` uploads its file after recording the step.
 2. **Record each step when it happens**, with the type that matches what you
    did. `--type` is required and must be true:
 
@@ -186,7 +215,10 @@ of them. Needs Route A (an API key).
    ```
 
    `--file` hashes the file locally and creates its own proof; only the hash
-   travels. Hashes in `--detail` are SHA-256 of what you sent or received,
+   travels — unless the trace keeps originals, or you add `--store` to this
+   step with the user's yes. Exit code 3 means the step was recorded but the
+   original was not kept: tell the user and retry the upload as printed.
+   Without custody, `--file` must point at a frozen copy (rule 6). Hashes in `--detail` are SHA-256 of what you sent or received,
    never the content itself. Use `--idempotency-key` so a retry does not
    write the step twice. A denial or an escalation must be recorded
    **before** acting, with `--phase pre_execution` — and only if that is

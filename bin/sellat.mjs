@@ -23,10 +23,10 @@ Usage:
   sellat original put <id> <file>         keep the original in custody (sends the bytes)
   sellat original delete <id>             end custody; the proof is untouched
 
-  sellat trace start <name> --agent-version <v> [--agent-id <uri>] [--id-only]
+  sellat trace start <name> --agent-version <v> [--agent-id <uri>] [--store] [--id-only]
   sellat trace step [<trace-id>] --type <action_type> [--detail key=value]... [--detail-json <json>]
                     [--file <path> | --hash <sha256>] [--name <name>] [--outcome <o>] [--phase <p>]
-                    [--model <id>] [--input-hash <sha256>] [--idempotency-key <k>] [--qualified]
+                    [--model <id>] [--input-hash <sha256>] [--idempotency-key <k>] [--qualified] [--store]
   sellat trace end [<trace-id>]           the close record; the trace takes no more
   sellat trace show [<trace-id>] [--out <file.jsonl>]   records, checked on this machine
   sellat trace verify <file>              check an exported trace offline (.jsonl, or a link's trace.json)
@@ -52,6 +52,12 @@ of them. The records follow the IETF draft «Agent Audit Trail» (-09):
 error, with the --detail keys that type requires (decision: decision_type;
 tool_call: tool_name, parameters_hash; …). Use --detail-json for numbers and
 booleans. <trace-id> defaults to $SELLAT_TRACE_ID.
+
+Some evidence changes right after it is sealed: a log keeps growing, a
+document is edited again. A proof only covers the exact bytes that were
+hashed, so keep those bytes: "--store" puts the original in Sellat's custody
+(on "trace start", for every step), or keep a frozen copy yourself and never
+touch it. Without the exact original, a proof of a file shows nothing.
 
 Add --json to any command to get the API's answer as is.
 
@@ -272,7 +278,13 @@ async function traceCommand([action, ...rest]) {
       values['principal-type'] || values['principal-id']
         ? { principal_type: values['principal-type'], principal_id: values['principal-id'], authority_ref: values['authority-ref'] ?? null }
         : undefined;
-    const view = await client.openTrace({ name, agentVersion: values['agent-version'], agentId: values['agent-id'], principal });
+    const view = await client.openTrace({
+      name,
+      agentVersion: values['agent-version'],
+      agentId: values['agent-id'],
+      principal,
+      keepOriginals: values.store === true,
+    });
     if (values['id-only']) console.log(view.id);
     else if (values.json) console.log(JSON.stringify(view, null, 2));
     else {
@@ -286,7 +298,7 @@ async function traceCommand([action, ...rest]) {
     if (values.file) {
       const hash = await sha256File(values.file);
       file = { hash, name: values.name ?? nameFromFilename(basename(values.file)), size: fileSize(values.file), mime_type: mimeTypeFor(values.file) };
-      if (!values.json) console.log(`sha256    ${hash}  (computed locally — the file was not uploaded)`);
+      if (!values.json) console.log(`sha256    ${hash}  (computed locally)`);
     } else if (values.hash) {
       file = { hash: values.hash.toLowerCase(), ...(values.name ? { name: values.name } : {}) };
     }
@@ -301,13 +313,34 @@ async function traceCommand([action, ...rest]) {
       file,
       idempotencyKey: values['idempotency-key'],
     });
+    // Custody of the original: asked on this step, or for the whole trace when it was opened.
+    const keep = values.store === true || result.trace?.keeps_originals === true;
+    let stored = null;
+    let storeProblem = null;
+    if (keep && file && result.file?.id && !result.replayed) {
+      if (!values.file) {
+        storeProblem = `this trace keeps originals, but --hash sent no file: upload it with "sellat original put ${result.file.id} <file>".`;
+      } else {
+        try {
+          stored = await client.putOriginal(result.file.id, readFileSync(values.file), { contentType: file.mime_type });
+        } catch (error) {
+          storeProblem = `the step is recorded, but the original was not kept: ${error.message} — retry with "sellat original put ${result.file.id} ${values.file}".`;
+        }
+      }
+    }
     if (values.json) {
-      console.log(JSON.stringify(result, null, 2));
+      console.log(JSON.stringify({ ...result, original: stored?.original ?? null, original_error: storeProblem }, null, 2));
     } else {
       console.log(`record    #${result.sequence} ${result.record.action_type} · ${result.record.outcome}${result.replayed ? ' (already recorded)' : ''}`);
       console.log(`hash      ${result.record_sha256}`);
       console.log(`after     ${short(result.record.prev_hash)}`);
       if (result.file) console.log(`file      ${result.file.id}  ${result.file.name ?? ''}`);
+      if (stored) console.log(`original  in custody (${stored.original?.size_bytes ?? file.size} bytes)`);
+      else if (file && !keep) console.log('original  stays on this machine: only its hash was sent. Keep it exactly as it is.');
+    }
+    if (storeProblem) {
+      console.error(`warning: ${storeProblem}`);
+      process.exitCode = 3;
     }
   } else if (action === 'end') {
     const view = await client.closeTrace(traceIdFrom(rest[0]));
