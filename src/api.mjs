@@ -22,6 +22,7 @@
  *   POST   /api/v2/traces/:id/steps             one step, chained to the one before, with or without a file
  *   POST   /api/v2/traces/:id/close             the close record; the trace takes no more
  *   GET    /api/v2/traces/:id?from&limit        the trace, its verdict, its records by page
+ *   POST   /api/v2/traces/:id/hidden            which steps its link hides
  *
  * Proofs are batched in a Merkle tree and anchored on Polygon within
  * minutes; every batch root is also attested on Bitcoin through
@@ -289,6 +290,15 @@ export function createClient({
       if (limit) params.set('limit', String(limit));
       const query = params.toString();
       return request('GET', `${tracePath(id)}${query ? `?${query}` : ''}`);
+    },
+
+    /**
+     * Which steps the trace's link hides: the whole set, replaced; `[]` hides
+     * none. A hidden step keeps its place and its hash on the link, its
+     * content does not leave the server. Hiding is not erasing.
+     */
+    hideTraceSteps(id, sequences) {
+      return request('POST', `${tracePath(id)}/hidden`, { body: { sequences } });
     },
 
     /** The trace with every record, read page by page. */

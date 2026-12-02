@@ -30,17 +30,23 @@ Say this accurately to the user; never overstate it.
 
 ## Ground rules
 
-1. **The file stays local.** Only the 64-hex SHA-256 travels. Never upload the
-   file unless the user explicitly asks for custody (`--store`).
+1. **The file stays local.** Its bytes never travel; what is sent is its
+   SHA-256, its name, its size and its type. Never upload the file unless the
+   user explicitly asks for custody: `--store` on the command, or a trace
+   they asked to open with `--store`.
 2. **The qualified timestamp costs money.** Add it only when the user asks for
    it, or when the date must hold up before a third party and the user agrees.
 3. **Never create, fund or move a wallet yourself.** The pay-per-call route
    uses a wallet the user set up for this purpose, with a spend cap.
 4. Same bytes twice return the existing proof; it is not charged again.
 5. **A link is public.** `sellat link` publishes a group's name and the name
-   of each of its proofs to anyone who has the URL. Run it only when the user
-   asked for a link or agreed to share, and never put in a `--name`, a
-   `--group` or a `--note` anything the user would not show.
+   of each of its proofs to anyone who has the URL. For a **trace** it
+   publishes every record: each step's type and `--detail` (an error
+   message, a tool's name), the agent's and the principal's ids, the file
+   names. Run it only when the user asked for a link or agreed to share, and
+   never put in a `--name`, a `--group`, a `--note` or a `--detail` anything
+   the user would not show: no personal data, no secrets, no content — a
+   hash of it instead. A record cannot be erased afterwards, only hidden.
 6. **A proof is worth only as much as the exact original.** It covers the
    bytes that were hashed, nothing else: whoever checks it later needs those
    same bytes. Never delete or change a file after sealing it, and tell the
@@ -181,23 +187,32 @@ Be accurate about what the file shows:
 ## A job that must hold together: a trace
 
 Use a trace instead of a group when the person reviewing the job must be able
-to tell that **no step is missing and the order is right** — work you were
-delegated for a client, an audit, anything someone may dispute. Each record
+to tell that **no recorded step was removed or reordered** — work you were
+delegated for a client, an audit, anything someone may dispute. The order is
+the order in which Sellat received the steps, and only a closed trace shows
+that none is missing at the end. Each record
 carries the SHA-256 of the one before it, and the close record commits to all
 of them. Needs Route A (an API key).
 
 1. **Open it once**, at the start, and keep its id:
 
    ```bash
-   export SELLAT_TRACE_ID=$(npx -y sellat-cli trace start "Report Q3 – ACME" --agent-version 1.0.0 --id-only)
+   export SELLAT_TRACE_ID=$(npx -y sellat-cli trace start "Report Q3 – ACME · trace" --agent-version <your version> --id-only)
    ```
 
-   `--agent-version` is required (your own version, semver). Add
+   The name must be new: a trace never reuses an existing group's name.
+   `--agent-version` is required: your real version in semver, or the
+   version of the script or workflow you are running — never a made-up one;
+   ask the user if you do not know it. Add
    `--agent-id urn:agent:<something stable>` if you have a stable name. Never
-   invent a principal: leave `--principal-*` out unless the user gave you one.
+   invent a principal: leave `--principal-*` out unless the user gave you
+   one, and never use an email address as an id (it is refused: ids are
+   public on the link and cannot be erased).
    Ask the user before opening it whether every step's original should be
    kept in custody (rule 6); if yes, add `--store` here once, and every
-   `trace step --file` uploads its file after recording the step.
+   `trace step --file` uploads its file after recording the step. When you
+   continue a trace someone else opened, `trace show` says whether it keeps
+   originals; `--no-store` on a step keeps that one file local.
 2. **Record each step when it happens**, with the type that matches what you
    did. `--type` is required and must be true:
 
@@ -214,11 +229,13 @@ of them. Needs Route A (an API key).
    npx -y sellat-cli trace step --type decision --detail decision_type=generate --file ./report.pdf --idempotency-key step-3
    ```
 
-   `--file` hashes the file locally and creates its own proof; only the hash
-   travels — unless the trace keeps originals, or you add `--store` to this
-   step with the user's yes. Exit code 3 means the step was recorded but the
-   original was not kept: tell the user and retry the upload as printed.
-   Without custody, `--file` must point at a frozen copy (rule 6). Hashes in `--detail` are SHA-256 of what you sent or received,
+   `--file` hashes the file locally and creates its own proof; its bytes do
+   not travel — unless the trace keeps originals, or you add `--store` to
+   this step with the user's yes. Exit code 3 means the step was recorded
+   but the original was not kept: tell the user and run the same command
+   again with the same `--idempotency-key`, which finishes the upload
+   without recording the step twice. Without custody, `--file` must point at
+   a frozen copy (rule 6). Hashes in `--detail` are SHA-256 of what you sent or received,
    never the content itself. Use `--idempotency-key` so a retry does not
    write the step twice. A denial or an escalation must be recorded
    **before** acting, with `--phase pre_execution` — and only if that is
@@ -235,7 +252,12 @@ of them. Needs Route A (an API key).
    close record, and so the whole trace, with one qualified timestamp, and
    spends one seal of the account.
 
-4. **Share it** only if the user wants it shared (rule 5): a trace is a group,
+4. **Hide what should not be read** before sharing:
+   `npx -y sellat-cli trace hide 2 5` hides steps 2 and 5 on the link (the
+   whole set each time; `--none` shows all again). A hidden step keeps its
+   place and its hash, so the chain still verifies; its content is not
+   shown. The first record and the close record cannot be hidden.
+5. **Share it** only if the user wants it shared (rule 5): a trace is a group,
    so `npx -y sellat-cli link "Report Q3 – ACME"` gives its URL. To check it
    without trusting Sellat: `npx -y sellat-cli trace show --out trace.json`,
    then `npx -y sellat-verify trace trace.json --fetch`, which recomputes the

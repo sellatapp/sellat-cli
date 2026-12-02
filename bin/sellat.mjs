@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -26,14 +27,18 @@ Usage:
   sellat trace start <name> --agent-version <v> [--agent-id <uri>] [--store] [--id-only]
   sellat trace step [<trace-id>] --type <action_type> [--detail key=value]... [--detail-json <json>]
                     [--file <path> | --hash <sha256>] [--name <name>] [--outcome <o>] [--phase <p>]
-                    [--model <id>] [--input-hash <sha256>] [--idempotency-key <k>] [--qualified] [--store]
+                    [--model <id>] [--input-hash <sha256>] [--idempotency-key <k>] [--qualified] [--store | --no-store]
   sellat trace end [<trace-id>] [--qualified]   the close record; --qualified seals it (one seal, the whole trace)
   sellat trace show [<trace-id>] [--out <trace.json>]   records, checked on this machine; --out saves them with their proof ids
+  sellat trace hide <n> [<n>...] | --none [<trace-id>]   which steps the link hides (the whole set, replaced)
   sellat trace verify <file>              check an exported trace offline (.jsonl, or a link's trace.json)
                                           exit 0 closed and intact · 2 intact but open · 1 broken
 
-The file is hashed locally; only its SHA-256 leaves your machine. The one
-exception is "--store" / "original put", which you ask for explicitly.
+The file is hashed locally and its bytes never leave your machine, unless you
+ask for custody: "--store", "original put", or a trace opened with "--store",
+which keeps the original of every step (each step says so before uploading;
+"--no-store" skips one). What is sent for a file is its SHA-256, its name, its
+size and its type.
 
 A group is one job in several steps: stamp each step with the same --group
 and its own --name, then "sellat link" gives one URL where a person reads the
@@ -59,6 +64,12 @@ hashed, so keep those bytes: "--store" puts the original in Sellat's custody
 (on "trace start", for every step), or keep a frozen copy yourself and never
 touch it. Without the exact original, a proof of a file shows nothing.
 
+A trace's link ("sellat link <name>") shows every record: the type of each
+step, its details (an error message, a tool's name), the agent's and the
+principal's ids, the file names. Put nothing in --detail you would not show,
+and hide a step with "trace hide <n>": its place and its hash stay, its
+content does not leave Sellat. Hiding is not erasing: a record is for good.
+
 Add --json to any command to get the API's answer as is.
 
 Configuration:
@@ -83,6 +94,8 @@ const { values, positionals } = parseArgs({
     off: { type: 'boolean' },
     qualified: { type: 'boolean' },
     store: { type: 'boolean' },
+    'no-store': { type: 'boolean' },
+    none: { type: 'boolean' },
     wait: { type: 'boolean' },
     help: { type: 'boolean' },
     json: { type: 'boolean' },
@@ -221,6 +234,9 @@ function save(result, fallbackName) {
 
 // --- Traces ----------------------------------------------------------------
 
+/** A file kept in custody is read whole, once: no custody plan holds more than this. */
+const CUSTODY_READ_MAX = 256 * 1024 * 1024;
+
 function traceIdFrom(ref) {
   const id = ref ?? process.env.SELLAT_TRACE_ID;
   if (!id) fail('this needs a <trace-id>, or SELLAT_TRACE_ID set to one.');
@@ -317,10 +333,36 @@ async function traceCommand([action, ...rest]) {
   } else if (action === 'step') {
     const id = traceIdFrom(rest[0]);
     if (!values.type) fail('trace step needs --type: tool_call, tool_response, decision, delegation, escalation or error.');
-    let file;
+    if (values.store && values['no-store']) fail('--store and --no-store cannot go together.');
+    if (values.file && values.hash) fail('send --file or --hash, not both.');
+    if (values.store && !values.file) fail('--store needs the file itself: --file <path>.');
+    if (values.qualified && !values.file && !values.hash) fail('--qualified seals a file: add --file <path> or --hash <sha256>.');
+
+    // Whether the original goes to custody is settled before the file is read: asked on this
+    // step, refused on this step, or the trace's own setting from when it was opened.
+    let keep = false;
+    let keepWhy = '';
     if (values.file) {
-      const hash = await sha256File(values.file);
-      file = { hash, name: values.name ?? nameFromFilename(basename(values.file)), size: fileSize(values.file), mime_type: mimeTypeFor(values.file) };
+      if (values.store) keep = true;
+      else if (!values['no-store']) {
+        keep = (await client.trace(id, { limit: 1 })).keeps_originals === true;
+        keepWhy = ' — this trace keeps originals, set when it was opened ("--no-store" skips this one)';
+      }
+    }
+
+    let file;
+    let bytes = null;
+    if (values.file) {
+      let hash;
+      if (keep) {
+        // Read once: the bytes that are hashed are the bytes that are kept, even if the file changes meanwhile.
+        if (fileSize(values.file) > CUSTODY_READ_MAX) fail(`${values.file} is too large to keep in custody. Use --no-store and keep a frozen copy yourself.`);
+        bytes = readFileSync(values.file);
+        hash = createHash('sha256').update(bytes).digest('hex');
+      } else {
+        hash = await sha256File(values.file);
+      }
+      file = { hash, name: values.name ?? nameFromFilename(basename(values.file)), size: bytes ? bytes.length : fileSize(values.file), mime_type: mimeTypeFor(values.file) };
       if (!values.json) console.log(`sha256    ${hash}  (computed locally)`);
     } else if (values.hash) {
       file = { hash: values.hash.toLowerCase(), ...(values.name ? { name: values.name } : {}) };
@@ -336,30 +378,34 @@ async function traceCommand([action, ...rest]) {
       file,
       idempotencyKey: values['idempotency-key'],
     });
-    // Custody of the original: asked on this step, or for the whole trace when it was opened.
-    const keep = values.store === true || result.trace?.keeps_originals === true;
+
     let stored = null;
     let storeProblem = null;
-    if (keep && file && result.file?.id && !result.replayed) {
-      if (!values.file) {
-        storeProblem = `this trace keeps originals, but --hash sent no file: upload it with "sellat original put ${result.file.id} <file>".`;
+    const alreadyKept = Boolean(result.file?.original);
+    if (keep && !alreadyKept) {
+      // Also on a retry: a step recorded whose upload was lost is completed here.
+      if (!result.file?.id) {
+        storeProblem = 'the step is recorded, but the server named no file to keep the original under.';
       } else {
+        if (!values.json) console.log(`custody   uploading the original${keepWhy}`);
         try {
-          stored = await client.putOriginal(result.file.id, readFileSync(values.file), { contentType: file.mime_type });
+          stored = await client.putOriginal(result.file.id, bytes, { contentType: file.mime_type });
         } catch (error) {
-          storeProblem = `the step is recorded, but the original was not kept: ${error.message} — retry with "sellat original put ${result.file.id} ${values.file}".`;
+          storeProblem = `the step is recorded, but the original was not kept: ${error.message} — retry this same command with the same --idempotency-key, or "sellat original put ${result.file.id} <the exact file>".`;
         }
       }
+    } else if (!values.file && values.hash && result.trace?.keeps_originals && !alreadyKept) {
+      storeProblem = `this trace keeps originals, but --hash sent no file: upload it with "sellat original put ${result.file?.id ?? '<file id>'} <file>".`;
     }
     if (values.json) {
-      console.log(JSON.stringify({ ...result, original: stored?.original ?? null, original_error: storeProblem }, null, 2));
+      console.log(JSON.stringify({ ...result, original: stored?.original ?? result.file?.original ?? null, original_error: storeProblem }, null, 2));
     } else {
       console.log(`record    #${result.sequence} ${result.record.action_type} · ${result.record.outcome}${result.replayed ? ' (already recorded)' : ''}`);
       console.log(`hash      ${result.record_sha256}`);
       console.log(`after     ${short(result.record.prev_hash)}`);
       if (result.file) console.log(`file      ${result.file.id}  ${result.file.name ?? ''}`);
-      if (stored) console.log(`original  in custody (${stored.original?.size_bytes ?? file.size} bytes)`);
-      else if (file && !keep) console.log('original  stays on this machine: only its hash was sent. Keep it exactly as it is.');
+      if (stored || alreadyKept) console.log(`original  in custody (${(stored ?? result.file).original?.size_bytes ?? file?.size ?? '?'} bytes)`);
+      else if (values.file && !keep) console.log('original  stays on this machine: its bytes were not sent. Keep it exactly as it is.');
     }
     if (storeProblem) {
       console.error(`warning: ${storeProblem}`);
@@ -395,10 +441,11 @@ async function traceCommand([action, ...rest]) {
       printTrace(view);
       if (view.keeps_originals) console.log('originals kept in custody: every "trace step --file" uploads its file');
       console.log('');
+      const hidden = new Set(view.hidden ?? []);
       for (const row of rows) {
         const r = row.record;
         const what = r.action_type === 'lifecycle' ? r.action_detail.event : `${r.action_type} · ${r.outcome}`;
-        console.log(`#${String(row.sequence).padEnd(4)} ${r.timestamp}  ${what}${r.output_hash ? `  file ${short(r.output_hash)}` : ''}`);
+        console.log(`#${String(row.sequence).padEnd(4)} ${r.timestamp}  ${what}${r.output_hash ? `  file ${short(r.output_hash)}` : ''}${hidden.has(row.sequence) ? '  (hidden on the link)' : ''}`);
       }
       console.log('');
       printVerdict(verdict, 'checked  ');
@@ -408,6 +455,21 @@ async function traceCommand([action, ...rest]) {
       else if (values.out) console.log(`not saved ${values.out}: the chain does not hold.`);
     }
     if (verdict.integrity !== 'intact') process.exitCode = 1;
+  } else if (action === 'hide') {
+    const UUIDISH = /^[0-9a-f]{8}-[0-9a-f]{4}-/i;
+    const id = traceIdFrom(rest.find((value) => UUIDISH.test(value)));
+    const numbers = rest.filter((value) => !UUIDISH.test(value));
+    if (values.none ? numbers.length > 0 : numbers.length === 0) {
+      fail('trace hide needs the positions of the steps to hide (as "trace show" numbers them), or --none to show them all again.');
+    }
+    const sequences = numbers.map((value) => Number(value));
+    if (!sequences.every((value) => Number.isSafeInteger(value) && value >= 0)) fail('trace hide takes record positions: whole numbers.');
+    const result = await client.hideTraceSteps(id, sequences);
+    if (values.json) console.log(JSON.stringify(result, null, 2));
+    else if (result.hidden.length) {
+      console.log(`hidden    records ${result.hidden.join(', ')} — on the link they show as a hidden record: place and hash, no content.`);
+      console.log('          Hiding is not erasing: the records stay in the chain.');
+    } else console.log('hidden    none: the link shows every record.');
   } else if (action === 'verify') {
     const [path] = rest;
     if (!path) fail('trace verify needs a file: the trace.json of "sellat trace show --out" or of a shared link, or a .jsonl of records.');
@@ -425,7 +487,7 @@ async function traceCommand([action, ...rest]) {
     }
     process.exit(verdictCode(verdict));
   } else {
-    fail('trace needs: start | step | end | show | verify. See: sellat --help');
+    fail('trace needs: start | step | end | show | hide | verify. See: sellat --help');
   }
 }
 
@@ -536,7 +598,13 @@ try {
     } else {
       console.log(`group     ${group.name}  (${group.proofs} proofs)`);
       console.log(`link      ${link.url}`);
-      console.log('\nAnyone with this link sees the group\'s name and each proof\'s name, and can check them without an account.');
+      if (group.trace) {
+        console.log('\nThis is a trace. Anyone with this link sees every record: each step\'s type and details (an error message,');
+        console.log('a tool\'s name), the agent\'s and the principal\'s ids, the file names — and can check the chain without an account.');
+        console.log('Hide a step with "sellat trace hide <n>": its place and hash stay, its content does not show.');
+      } else {
+        console.log('\nAnyone with this link sees the group\'s name and each proof\'s name, and can check them without an account.');
+      }
     }
   } else if (command === 'account') {
     const a = await makeClient().account();

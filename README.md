@@ -188,14 +188,18 @@ $ npx sellat-verify trace report-q3.json --fetch   # the chain and its date, wit
 - `--type` is required: `tool_call`, `tool_response`, `decision`,
   `delegation`, `escalation` or `error`, each with the `--detail` keys the
   draft requires. Use `--detail-json` for numbers and booleans.
-- `--file` hashes the file here and creates its own proof; only the hash is
-  sent, and it goes into the record as `output_hash`.
+- `--file` hashes the file here and creates its own proof; its bytes are not
+  sent (its hash, name, size and type are), and the hash goes into the
+  record as `output_hash`.
 - **Keep the exact original.** A proof covers the bytes that were hashed; a
   log that keeps growing or a document edited later is no longer them.
   `trace start --store` keeps every step's original in Sellat's custody
   (encrypted, re-checked on download), `trace step --store` one step's. Without
-  custody, seal a frozen copy and never touch it. Exit code 3: the step was
-  recorded but its original was not kept.
+  custody, seal a frozen copy and never touch it. A step on a trace that
+  keeps originals says so before uploading; `--no-store` keeps one file
+  local. The file is read once, so what is kept is exactly what was hashed.
+  Exit code 3: the step was recorded but its original was not kept — run the
+  same command again with the same `--idempotency-key` to finish it.
 - Each record is anchored by its own proof, at your plan's speed. `trace show`
   and `trace verify` recompute every hash on your machine and compare the
   head with the one the server states; they exit 1 when the chain is broken
@@ -205,8 +209,13 @@ $ npx sellat-verify trace report-q3.json --fetch   # the chain and its date, wit
   [`sellat-verify trace`](https://github.com/skanthemore/sellat-verify),
   which reads the anchor from the chain.
 - What the agent says about itself (`--agent-id`, `--principal-*`) is shown
-  as declared: Sellat cannot check it. The trace is a group, so
-  `sellat link "<name>"` shares it like any other.
+  as declared: Sellat cannot check it. An email address is refused as an id:
+  ids are public on the link and a record cannot be erased.
+- The trace is a group, so `sellat link "<name>"` shares it. **Its link
+  shows every record** — each step's type and details, the ids, the file
+  names — not only names. `sellat trace hide 2 5` hides steps on the link:
+  their place and hash stay and the chain still verifies; their content is
+  not shown. Hiding is not erasing.
 - Opening and closing are free; each step counts against a daily step budget
   the size of your proof budget.
 - `trace end --qualified` also seals the close record with the qualified
