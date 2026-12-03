@@ -244,6 +244,12 @@ of them. Needs Route A (an API key).
    write the step twice. A denial or an escalation must be recorded
    **before** acting, with `--phase pre_execution` — and only if that is
    really when you record it.
+
+   A free account records a fixed number of steps in all, once; it does not
+   renew (`npx -y sellat-cli account` shows what is left). When a step is
+   refused because the allowance is used up, nothing was recorded: say so
+   to the user, close the trace so what exists stays complete, and do not
+   go on as if the rest were recorded.
 3. **Close it** when the job is done. Without the close record nobody can
    tell whether steps are missing at the end, and every verifier says so:
 

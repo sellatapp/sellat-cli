@@ -225,8 +225,10 @@ $ npx sellat-verify trace report-q3.json --fetch   # the chain and its date, wit
   their place and hash stay and the chain still verifies; their content is
   not shown. The list replaces the previous one, and the command says which
   steps show again. Hiding is not erasing.
-- Opening and closing are free; each step counts against a daily step budget
-  the size of your proof budget.
+- Opening and closing are free. A free account records a fixed number of
+  steps in all, once — it does not renew; `sellat account` shows what is
+  left — and the API answers `402` when it is used up. Open traces can
+  still be closed. A paid account has no such total.
 - `trace end --qualified` also seals the close record with the qualified
   eIDAS timestamp (RFC 3161). The close record commits to every record, so
   one seal covers the whole trace; it spends one seal of your account, and

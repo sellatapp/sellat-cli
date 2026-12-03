@@ -671,6 +671,9 @@ try {
       console.log(`seals     ${a.seals.remaining} left (${a.seals.welcome_remaining} welcome + ${a.seals.pack_remaining} pack) · buy: ${a.seals.buy_url}`);
       console.log(`custody   ${a.custody.available ? `${a.custody.used_bytes} of ${a.custody.max_account_bytes} bytes used` : 'not available'}`);
       console.log(`proofs    ${a.proofs.used_today} of ${a.proofs.daily_limit} today`);
+      // A free account's Sellat Trace allowance: steps in all, once. Absent on the Pro account.
+      const steps = a.traces?.free_steps;
+      if (steps) console.log(`trace     ${steps.remaining} of ${steps.limit} free steps left (one total per account: it does not renew)`);
     }
   } else if (command === 'download') {
     const [id, what] = args;
