@@ -1,12 +1,12 @@
 ---
 name: sellat
-description: Create independently verifiable proof that an exact file or record existed at a given time and has not changed since (proof of existence, timestamping, tamper-evident audit trail). Hashes locally with SHA-256 and sends only the hash; anchors it on Polygon and Bitcoin, with an optional eIDAS qualified timestamp. Use when the user wants to timestamp, notarize, seal or protect a file, contract, photo, dataset, release or log; when an agent must leave evidence of its own outputs, decisions or execution logs; when a job in several steps should end as one verifiable file with a single link a person can open; or when checking a file against an existing Sellat proof. Works with a Sellat API key or, without an account, paying per call over x402 (USDC on Base).
+description: Create independently verifiable proof that an exact file or record existed at a given time and has not changed since (proof of existence, timestamping, tamper-evident audit trail). Hashes locally with SHA-256 and sends the hash, never the file's bytes unless custody is asked for; anchors it on Polygon and Bitcoin, with an optional eIDAS qualified timestamp. Use when the user wants to timestamp, notarize, seal or protect a file, contract, photo, dataset, release or log; when an agent must leave evidence of its own outputs, decisions or execution logs; when a job in several steps should end as one verifiable file with a single link a person can open; or when checking a file against an existing Sellat proof. Works with a Sellat API key or, without an account, paying per call over x402 (USDC on Base). For Sellat Trace (a chained record of an agent's work), use the `sellat-trace` skill.
 license: MIT
 compatibility: Requires Node.js 18.11+ and network access to sellat.app. The pay-per-call route also needs the npm packages @x402/fetch, @x402/evm and viem at the versions pinned in scripts/package-lock.json, and a wallet with USDC on Base set up by the user.
 metadata:
   author: sellat
   homepage: https://sellat.app/developers
-  version: "1.1.0"
+  version: "1.3.0"
 ---
 
 # Sellat: proof that exact data existed at a time
@@ -15,6 +15,15 @@ Sellat turns the SHA-256 of a file or record into a proof that anyone can
 verify without trusting Sellat: the hash goes into a Merkle batch anchored on
 Polygon within minutes and attested on Bitcoin (OpenTimestamps) hours later.
 An optional qualified eIDAS timestamp (RFC 3161) can be added to a proof.
+
+## Which one
+
+| The user wants… | Use |
+|---|---|
+| proof that one file or record existed | a proof — «Route A» (API key) or «Route B» (wallet, no account) |
+| several steps of a job behind one link | a group — «A whole job: one group, one link» |
+| **Sellat Trace** | the **`sellat-trace` skill**: https://sellat.app/sellat-trace/skill.md (installed: `npx skills add skanthemore/sellat-cli --skill sellat-trace`). Not a group. |
+| to check an existing proof | «Verifying a proof» |
 
 ## What a proof shows, and what it does not
 
@@ -30,17 +39,50 @@ Say this accurately to the user; never overstate it.
 
 ## Ground rules
 
-1. **The file stays local.** Only the 64-hex SHA-256 travels. Never upload the
-   file unless the user explicitly asks for custody (`--store`).
+1. **The file stays local.** Its bytes never travel; what is sent is its
+   SHA-256, its name, its size and its type. Never upload the file unless the
+   user explicitly asks for custody: `--store` on the command.
 2. **The qualified timestamp costs money.** Add it only when the user asks for
    it, or when the date must hold up before a third party and the user agrees.
 3. **Never create, fund or move a wallet yourself.** The pay-per-call route
    uses a wallet the user set up for this purpose, with a spend cap.
 4. Same bytes twice return the existing proof; it is not charged again.
 5. **A link is public.** `sellat link` publishes a group's name and the name
-   of each of its proofs to anyone who has the URL. Run it only when the user
-   asked for a link or agreed to share, and never put in a `--name`, a
-   `--group` or a `--note` anything the user would not show.
+   of each of its proofs to anyone who has the URL. Run it only when the
+   user asked for a link or agreed to share, and never put in a `--name`, a
+   `--group` or a `--note` anything the user would not show: no personal
+   data, no secrets, no content — a hash of it instead.
+6. **A proof is worth only as much as the exact original.** It covers the
+   bytes that were hashed, nothing else: whoever checks it later needs those
+   same bytes. Never delete or change a file after sealing it, and tell the
+   user where it is. See «Keep the exact original» below.
+7. **«Sellat Trace» is the other skill.** When the user names Sellat Trace,
+   follow the `sellat-trace` skill (https://sellat.app/sellat-trace/skill.md):
+   open a record, add one step per action, close it. Never answer that
+   request with a group of separate proofs — a group cannot show that no step
+   is missing.
+
+## Keep the exact original
+
+Some evidence stops being the same the moment after it is sealed: a log
+keeps growing, a document gets edited again, an export is regenerated. The
+proof still shows that *those* bytes existed — but if nobody kept them, it
+shows nothing anyone can open. Before you seal something that will keep
+changing, **tell the user this in one or two plain sentences** and let them
+choose:
+
+- **Custody in Sellat** (`--store`): the exact original is kept, encrypted,
+  next to its proof, and checked against it on every download. It is the
+  one case where the file leaves the machine, so it needs the user's yes.
+  The free account includes storage; `sellat account` shows how much is left.
+- **No custody: then you guarantee the proof.** Copy the file as it is at
+  that moment to a frozen copy with a clear name (for a log:
+  `run-2026-12-02T08-00Z.log`), seal **that copy**, never modify it, and tell
+  the user where it is kept and that it must be kept as is. Never seal a file
+  that something else is still writing to.
+
+If the user declines both, seal anyway only if they understand that the
+proof will not be checkable once the file changes, and say so in your reply.
 
 ## Route A: with a Sellat account (API key)
 
@@ -59,7 +101,9 @@ npx -y sellat-cli stamp ./step.pdf --group "Order 1234" --name "2. Invoice sent"
 npx -y sellat-cli link "Order 1234"                    # one public link for the whole job
 ```
 
-Add `--json` to any command for machine-readable output.
+Add `--json` to any command for machine-readable output. Another Sellat
+server (a staging one, say) is `SELLAT_API_URL=https://<host>`; the same
+host serves its own API reference at `/developers/openapi.json`.
 
 ## Route B: no account, pay per call (x402)
 
@@ -98,6 +142,8 @@ One proof shows one moment. When a job has several steps and a person will
 have to review it afterwards (an order, a report with its sources, a task you
 were delegated), file every step under one **group** and hand over one link.
 This needs Route A (an API key): a wallet that pays per call has no groups.
+If the user asked for **Sellat Trace**, stop here: that is the `sellat-trace`
+skill, not a group.
 
 1. **Choose the group's name once**, at the start, and reuse it exactly:
    something the user would recognise, such as `Order 1234` or

@@ -19,9 +19,10 @@ Accepted. Anchored in minutes — track it with: sellat watch 6f2c9b1e-0d1a-4b9f
 ```
 
 `sellat-cli` talks to the [SELLAT](https://sellat.app) API v2, which is
-**hash-only by design**: your file is hashed locally with SHA-256 and only
-that fingerprint is submitted. The bytes never leave your machine — unless
-you explicitly ask for custody with `--store`.
+**hash-only by design**: your file is hashed locally with SHA-256, and what is
+sent is that fingerprint with the file's name, size and type. The bytes never
+leave your machine unless you ask for custody: `--store`, `original put`, or
+a trace opened with `--store`, which says so before each upload.
 
 What you get for one hash:
 
@@ -87,15 +88,22 @@ Submitting the same file twice returns the proof that already exists. A
 retry with the same `Idempotency-Key` (see the library) never creates a
 second proof or spends a second seal.
 
-## As an agent skill
+## As agent skills
 
-`skills/sellat/` is an [Agent Skill](https://agentskills.io): it teaches an AI
-agent (Claude Code, Codex, Cursor, Gemini CLI, Copilot and other clients of
-the open standard) when and how to create and verify Sellat proofs, with this
-CLI or, without an account, paying per call over x402.
+Two [Agent Skills](https://agentskills.io) teach an AI agent (Claude Code,
+Codex, Cursor, Gemini CLI, Copilot and other clients of the open standard)
+how to use Sellat with this CLI:
+
+- `skills/sellat/` — proofs of files and records, groups behind one link,
+  verification; with an API key or, without an account, paying per call over
+  x402. Served at https://sellat.app/skill.md.
+- `skills/sellat-trace/` — Sellat Trace: a chained record of an agent's work,
+  opened, filled step by step and closed. Served at
+  https://sellat.app/sellat-trace/skill.md.
 
 ```console
 $ npx skills add skanthemore/sellat-cli --skill sellat
+$ npx skills add skanthemore/sellat-cli --skill sellat-trace
 ```
 
 ## As a library
@@ -157,9 +165,84 @@ package. A group is what the Sellat dashboard calls an evidence file
 - **Order.** The link orders steps by the date of their anchor. A free
   account anchors every four hours, so steps stamped within the same slot
   share one proven date and their order is not proven. If the order matters,
-  put the previous step's SHA-256 inside the next step's file.
+  use a trace (below).
 - A proof is in one group; stamping the same bytes again with another
   `--group` moves it.
+
+## A job that must hold together: a trace
+
+A group shows each step; it cannot show that none is missing, nor their order
+within one anchoring slot. A **trace** can: each record carries the SHA-256 of
+the one before it and is dated on a public network within minutes. From then
+on no step can be changed, removed or reordered without it showing — a
+rewritten trace would carry later dates — and `trace end` writes a close
+record that commits to all of them. Without that close record, the end of a trace cannot be checked,
+and every verifier says so.
+
+```console
+$ export SELLAT_TRACE_ID=$(sellat trace start "Report Q3 – ACME" --agent-version 1.4.0 --id-only)
+$ sellat trace step --type tool_call --detail tool_name=crm_export --detail parameters_hash=<sha256>
+$ sellat trace step --type decision --detail decision_type=generate --file report.pdf
+$ sellat trace end
+$ sellat trace show --out report-q3.json
+checked   chain intact · closed (4 records)
+$ npx sellat-verify trace report-q3.json --fetch   # the chain and its date, without trusting Sellat
+```
+
+- The records follow the IETF Internet-Draft **Agent Audit Trail**
+  (`draft-sharif-agent-audit-trail-09`): its fields, its `prev_hash` over
+  RFC 8785 (JCS) JSON, its genesis and close records. It is a draft, not a
+  standard, and Sellat does not sign records yet (the draft asks an
+  independent recorder to).
+- `--type` is required: `tool_call`, `tool_response`, `decision`,
+  `delegation`, `escalation` or `error`, each with the `--detail` keys the
+  draft requires. Use `--detail-json` for numbers and booleans.
+- `--file` hashes the file here and creates its own proof; its bytes are not
+  sent (its hash, name, size and type are), and the hash goes into the
+  record as `output_hash`.
+- **Keep the exact original.** A proof covers the bytes that were hashed; a
+  log that keeps growing or a document edited later is no longer them.
+  `trace start --store` keeps every step's original in Sellat's custody
+  (encrypted, re-checked on download), `trace step --store` one step's. Without
+  custody, seal a frozen copy and never touch it. A step on a trace that
+  keeps originals says so before uploading; `--no-store` keeps one file
+  local. The file is read once, so what is kept is exactly what was hashed.
+  Exit code 3: the step was recorded but something asked for was not done —
+  its original was not kept (run the same command again with the same
+  `--idempotency-key` to finish it), or its file's qualified seal was not
+  issued (`sellat seal <file id>` adds it later).
+- Each record is anchored by its own proof within minutes, on every plan.
+  `trace show` recomputes every hash on your machine and compares the head
+  with the one the server states; `trace verify` does the same on a saved
+  file. Both exit 1 when the chain is broken (`trace verify`: 0 closed, 4
+  open, 1 broken or not a trace, 2 file not found or wrong usage, as in
+  `sellat-verify trace`; `trace end` exits 1 if the trace read back is not
+  closed, and 3 if it closed without the qualified seal it asked for). That
+  shows the records are consistent, **not when they existed**: for the
+  dates, save the trace with `--out trace.json` — it keeps
+  every record's proof id, and writes the steps hidden on the link as the
+  link does, place and hash only (`--with-hidden` keeps them in full, for
+  you only) — and run
+  [`sellat-verify trace`](https://github.com/skanthemore/sellat-verify),
+  which reads the anchor from the chain.
+- What the agent says about itself (`--agent-id`, `--principal-*`) is shown
+  as declared: Sellat cannot check it. An email address is refused as an id:
+  ids are public on the link and a record cannot be erased.
+- The trace is a group, so `sellat link "<name>"` shares it. **Its link
+  shows every record** — each step's type and details, the ids, the file
+  names — not only names. `sellat trace hide 2 5` hides steps on the link:
+  their place and hash stay and the chain still verifies; their content is
+  not shown. The list replaces the previous one, and the command says which
+  steps show again. Hiding is not erasing.
+- Opening and closing are free. A free account records a fixed number of
+  steps in all, once — it does not renew; `sellat account` shows what is
+  left — and the API answers `402` when it is used up. Open traces can
+  still be closed. The Pro account has no such total.
+- `trace end --qualified` also seals the close record with the qualified
+  eIDAS timestamp (RFC 3161). The close record commits to every record, so
+  one seal covers the whole trace; it spends one seal of your account, and
+  asking again returns the same seal. A trace closed without it can be
+  sealed later the same way.
 
 ## What a stamp claims
 

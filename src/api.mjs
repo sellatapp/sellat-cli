@@ -18,6 +18,11 @@
  *   GET    /api/v2/proofs/:id/original          download it
  *   DELETE /api/v2/proofs/:id/original          end custody; the proof is untouched
  *   GET    /api/v2/account                      seals, custody, today's budget
+ *   POST   /api/v2/traces                       open a trace (a chained group): its genesis record
+ *   POST   /api/v2/traces/:id/steps             one step, chained to the one before, with or without a file
+ *   POST   /api/v2/traces/:id/close             the close record; the trace takes no more
+ *   GET    /api/v2/traces/:id?from&limit        the trace, its verdict, its records by page
+ *   POST   /api/v2/traces/:id/hidden            which steps its link hides
  *
  * Proofs are batched in a Merkle tree and anchored on Polygon within
  * minutes; every batch root is also attested on Bitcoin through
@@ -49,7 +54,11 @@ export function createClient({
   const base = baseUrl.replace(/\/+$/, '');
 
   async function request(method, path, { body, rawBody, contentType, headers = {}, binary = false } = {}) {
+    // A server that accepts and never answers must not hang the command. Uploads of an
+    // original carry their own bytes and may take long: they are not timed out here.
+    const timeout = rawBody === undefined ? { signal: AbortSignal.timeout(120_000) } : {};
     const response = await fetchImpl(`${base}${path}`, {
+      ...timeout,
       method,
       headers: {
         Authorization: `Bearer ${token}`,
@@ -86,6 +95,14 @@ export function createClient({
       throw new SellatApiError('Invalid or revoked API token.', { status: 401, code: 'unauthorized' });
     }
     if (response.status === 402) {
+      // A trace's free steps used up is not a seal problem: buying seals does not bring them back.
+      if (error?.reason === 'free_steps_used_up') {
+        throw new SellatApiError(message ?? 'The free Sellat Trace steps of this account are used up.', {
+          status: 402,
+          code: 'free_steps_used_up',
+          details: error,
+        });
+      }
       const remaining = error?.seals_remaining ?? 0;
       throw new SellatApiError(
         `${message ?? 'No qualified seals left.'} (seals remaining: ${remaining}) → ${error?.buy_url ?? 'https://sellat.app/precios'}`,
@@ -108,11 +125,16 @@ export function createClient({
         details: typeof error === 'object' ? error : undefined,
       });
     }
+    // A success with a body that is not JSON (cut, or not the API) is not an answer.
+    if (payload === null || typeof payload !== 'object') {
+      throw new SellatApiError(`The API answered HTTP ${response.status} with a body that is not JSON.`, { status: response.status, code: 'bad_answer' });
+    }
 
     return payload;
   }
 
   const proofPath = (id) => `/api/v2/proofs/${encodeURIComponent(id)}`;
+  const tracePath = (id) => `/api/v2/traces/${encodeURIComponent(id)}`;
   const groupPath = (id) => `/api/v2/groups/${encodeURIComponent(id)}`;
 
   return {
@@ -218,6 +240,96 @@ export function createClient({
     /** Plan, seals remaining, custody usage, today's proof budget. */
     account() {
       return request('GET', '/api/v2/account');
+    },
+
+    /**
+     * Open a trace: a new group whose records are chained, each one carrying
+     * the hash of the one before it, so none can be changed, removed or
+     * reordered unnoticed. `agentVersion` is required; `agentId` (a URI) and
+     * `principal` ({ principal_type, principal_id, authority_ref }) are what
+     * the agent declares about itself — shown as declared, not checked.
+     * `keepOriginals: true` is the account's choice to keep every step's
+     * original in custody; the client then uploads each file after its step
+     * (`putOriginal`). Free.
+     */
+    openTrace({ name, agentVersion, agentId, principal, keepOriginals }) {
+      return request('POST', '/api/v2/traces', {
+        body: {
+          name,
+          agent_version: agentVersion,
+          ...(keepOriginals ? { keep_originals: true } : {}),
+          ...(agentId !== undefined ? { agent_id: agentId } : {}),
+          ...(principal !== undefined ? { principal } : {}),
+        },
+      });
+    },
+
+    /**
+     * One step. `actionType` is required: tool_call, tool_response, decision,
+     * delegation, escalation or error, each with the `actionDetail` keys the
+     * draft requires. `file` ({ hash, name?, size?, mime_type?, qualified? })
+     * creates the file's own proof first; its hash, name, size and type are sent,
+     * never its bytes.
+     */
+    traceStep(id, { actionType, actionDetail, outcome, recordPhase, inputHash, modelId, file, idempotencyKey }) {
+      return request('POST', `${tracePath(id)}/steps`, {
+        body: {
+          action_type: actionType,
+          action_detail: actionDetail,
+          ...(outcome !== undefined ? { outcome } : {}),
+          ...(recordPhase !== undefined ? { record_phase: recordPhase } : {}),
+          ...(inputHash !== undefined ? { input_hash: inputHash } : {}),
+          ...(modelId !== undefined ? { model_id: modelId } : {}),
+          ...(file !== undefined ? { file } : {}),
+        },
+        headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
+      });
+    },
+
+    /**
+     * The close record: it commits to every record before it. Closing twice is
+     * harmless. `qualified: true` also seals the close record's hash with the
+     * qualified eIDAS timestamp — one seal for the whole trace, spent from the
+     * account (402 when there is none); asking again returns the same seal.
+     */
+    closeTrace(id, { qualified } = {}) {
+      return request('POST', `${tracePath(id)}/close`, qualified ? { body: { qualified: true } } : {});
+    },
+
+    /**
+     * The trace, the server's verdict and one page of records as they were
+     * hashed: `from` is a record position, `next_from` in the answer the next
+     * page's, null at the end.
+     */
+    trace(id, { from, limit } = {}) {
+      const params = new URLSearchParams();
+      if (from) params.set('from', String(from));
+      if (limit) params.set('limit', String(limit));
+      const query = params.toString();
+      return request('GET', `${tracePath(id)}${query ? `?${query}` : ''}`);
+    },
+
+    /**
+     * Which steps the trace's link hides: the whole set, replaced; `[]` hides
+     * none. A hidden step keeps its place and its hash on the link, its
+     * content does not leave the server. Hiding is not erasing.
+     */
+    hideTraceSteps(id, sequences) {
+      return request('POST', `${tracePath(id)}/hidden`, { body: { sequences } });
+    },
+
+    /** The trace with every record, read page by page. */
+    async traceWithRecords(id) {
+      const first = await this.trace(id, { limit: 500 });
+      const rows = [...(first.record_list ?? [])];
+      let next = first.next_from;
+      while (next !== null && next !== undefined) {
+        const page = await this.trace(id, { from: next, limit: 500 });
+        rows.push(...(page.record_list ?? []));
+        // A server that does not advance would loop for ever.
+        next = page.next_from > next ? page.next_from : null;
+      }
+      return { view: first, rows };
     },
   };
 }
