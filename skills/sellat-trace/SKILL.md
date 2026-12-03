@@ -6,10 +6,30 @@ compatibility: Requires Node.js 18.11+, network access to sellat.app and a Sella
 metadata:
   author: sellat
   homepage: https://sellat.app/sellat-trace
-  version: "1.1.0"
+  version: "1.2.0"
 ---
 
 # Sellat Trace: a verifiable record of an agent's work
+
+## In short — do exactly this
+
+1. **Open the record before you search, read or call anything:**
+   `npx -y sellat-cli trace start "<name>" --agent-version <version> --id-only`.
+2. **After each action, before the next one, record one step.** A search:
+   `tool_call` with `tool_name=web_search` and the `query`. A page you open:
+   `tool_call` with `tool_name`, `title` and `url`. What it said:
+   `tool_response` with a one-sentence `summary`. Public sources go in clear.
+3. **Your conclusion:** a `decision` with `decision_type=verdict` and a
+   one-sentence `summary`.
+4. **Close it** (`trace end`) and give the user the link
+   (`npx -y sellat-cli link "<name>"`).
+5. **Private things only as a hash:** personal data, secrets, a client's
+   documents — their SHA-256, never the text.
+6. **If you can only reach Sellat after the work is done, tell the user:**
+   the record then shows when you wrote it, not when you worked.
+
+The same over HTTP: «Without the CLI», below. The rest of this file is the
+detail of each point.
 
 A Sellat Trace record is a chain of steps. Each step is a JSON record (IETF
 draft «Agent Audit Trail») that carries the SHA-256 of the step before it;
