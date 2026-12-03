@@ -1,6 +1,6 @@
 ---
 name: sellat
-description: Create independently verifiable proof that an exact file or record existed at a given time and has not changed since (proof of existence, timestamping, tamper-evident audit trail). Hashes locally with SHA-256 and sends the hash, never the file's bytes unless custody is asked for; anchors it on Polygon and Bitcoin, with an optional eIDAS qualified timestamp. Use when the user wants to timestamp, notarize, seal or protect a file, contract, photo, dataset, release or log; when an agent must leave evidence of its own outputs, decisions or execution logs; when a job in several steps should end as one verifiable file with a single link a person can open; when the user asks for Sellat Trace or for every step of an agent's work to be recorded as one chained record that shows none was removed or reordered; or when checking a file against an existing Sellat proof. Works with a Sellat API key or, without an account, paying per call over x402 (USDC on Base).
+description: Create independently verifiable proof that an exact file or record existed at a given time and has not changed since (proof of existence, timestamping, tamper-evident audit trail). Hashes locally with SHA-256 and sends the hash, never the file's bytes unless custody is asked for; anchors it on Polygon and Bitcoin, with an optional eIDAS qualified timestamp. Use when the user wants to timestamp, notarize, seal or protect a file, contract, photo, dataset, release or log; when an agent must leave evidence of its own outputs, decisions or execution logs; when a job in several steps should end as one verifiable file with a single link a person can open; when the user asks for Sellat Trace (a chained record of an agent's work that shows no step was removed or reordered); or when checking a file against an existing Sellat proof. Works with a Sellat API key or, without an account, paying per call over x402 (USDC on Base).
 license: MIT
 compatibility: Requires Node.js 18.11+ and network access to sellat.app. The pay-per-call route also needs the npm packages @x402/fetch, @x402/evm and viem at the versions pinned in scripts/package-lock.json, and a wallet with USDC on Base set up by the user.
 metadata:
@@ -51,11 +51,10 @@ Say this accurately to the user; never overstate it.
    bytes that were hashed, nothing else: whoever checks it later needs those
    same bytes. Never delete or change a file after sealing it, and tell the
    user where it is. See «Keep the exact original» below.
-7. **«Sellat Trace» means a trace.** When the user names Sellat Trace, asks
-   for a trace, or asks you to record every step of the work, open a trace
-   («A job that must hold together: a trace», below): start it, add one step
-   per action, close it. Never answer that request with a group of separate
-   proofs — a group cannot show that no step is missing.
+7. **«Sellat Trace» means a trace.** When the user names Sellat Trace, open
+   a trace («A job that must hold together: a trace», below): start it, add
+   one step per action, close it. Never answer that request with a group of
+   separate proofs — a group cannot show that no step is missing.
 
 ## Keep the exact original
 
@@ -137,8 +136,8 @@ One proof shows one moment. When a job has several steps and a person will
 have to review it afterwards (an order, a report with its sources, a task you
 were delegated), file every step under one **group** and hand over one link.
 This needs Route A (an API key): a wallet that pays per call has no groups.
-If the user asked for **Sellat Trace** or for every step to be recorded, stop
-here and use a trace (next section) instead.
+If the user asked for **Sellat Trace**, stop here and use a trace (next
+section) instead.
 
 1. **Choose the group's name once**, at the start, and reuse it exactly:
    something the user would recognise, such as `Order 1234` or
