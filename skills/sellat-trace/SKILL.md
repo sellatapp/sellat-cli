@@ -6,7 +6,7 @@ compatibility: Requires Node.js 18.11+, network access to sellat.app and a Sella
 metadata:
   author: sellat
   homepage: https://sellat.app/sellat-trace
-  version: "1.0.1"
+  version: "1.1.0"
 ---
 
 # Sellat Trace: a verifiable record of an agent's work
@@ -34,9 +34,12 @@ cannot show that no step is missing.
 3. **A link is public, and a record cannot be erased.** The link publishes
    every visible step: its type and `--detail` (an error message, a tool's
    name), the agent's and the principal's ids, the file names. Share only
-   when the user asked or agreed, and never put in a name or a `--detail`
-   anything the user would not show: no personal data, no secrets, no
-   content — a hash of it instead. A step can be hidden later, never erased.
+   when the user asked or agreed. **What is already public goes in clear**:
+   the title and URL of a public web page you opened, the name of a public
+   dataset or law — that is what lets a reader follow the work. **What is
+   private goes only as a hash**: personal data, secrets, a client's
+   documents or messages, anything behind a login. When unsure, hash it. A
+   step can be hidden later, never erased.
 4. **A step is worth only as much as the exact original.** A file's proof
    covers the bytes that were hashed. Without custody, `--file` must point at
    a frozen copy that nobody will change, and the user must know where it is
@@ -44,8 +47,9 @@ cannot show that no step is missing.
    never touch it). Before recording something that keeps changing, tell the
    user in one or two plain sentences and let them choose custody or a frozen
    copy.
-5. **Record as you go, never at the end.** Open the record before your
-   first action. Then, after each action — a search, a page you open, a tool
+5. **Record as you go, never at the end.** Open the record before you
+   search, read or call anything — the record starts when the work starts.
+   Then, after each action — a search, a page you open, a tool
    you call, a decision — record it right away, before you start the next
    one. Sellat stamps every step with the time it receives it (you cannot
    send a time), so the times are the story of the work: steps sent in one
@@ -127,6 +131,28 @@ says «not anchored yet»; run it again.
    ```bash
    npx -y sellat-cli trace step --type decision --detail decision_type=generate --file ./report.pdf --idempotency-key step-3
    ```
+
+   **Research, the most common case.** Every source is a call and its
+   answer; only the conclusion is a decision. For each search or page:
+
+   ```bash
+   # 1. the moment you open it: a tool_call, with the public title and URL (rule 3)
+   npx -y sellat-cli trace step --type tool_call --json --idempotency-key src-1 \
+     --detail tool_name=open_page --detail parameters_hash=<sha256 of the URL> \
+     --detail "title=Cars and vans – Climate Action" \
+     --detail url=https://climate.ec.europa.eu/eu-action/transport-decarbonisation/road-transport/cars-and-vans_en
+   # 2. what it said, in one sentence: a tool_response; parent_call_id is
+   #    record.record_id from step 1's --json answer
+   npx -y sellat-cli trace step --type tool_response --idempotency-key src-1-read \
+     --detail tool_name=open_page --detail response_hash=<sha256 of the text you read> \
+     --detail parent_call_id=<record_id of step 1> \
+     --detail "summary=Regulation (EU) 2023/851 sets a 100 % CO2 cut for new cars from 2035"
+   ```
+
+   A web search is the same pair with `tool_name=web_search` and the query
+   as `query=`. After the last source, one `decision` with
+   `decision_type=verdict` and the conclusion in `summary=`. Five sources
+   checked means ten steps plus the verdict, each sent when it happened.
 
    `--file` hashes the file locally and creates its own proof; its bytes do
    not travel — unless the trace keeps originals, or you add `--store` to
