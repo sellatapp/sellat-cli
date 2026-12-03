@@ -196,6 +196,21 @@ that none is missing at the end. Each record
 carries the SHA-256 of the one before it, and the close record commits to all
 of them. Needs Route A (an API key).
 
+In short — the whole life of a trace (details below; the same over HTTP in
+«Without the CLI»):
+
+```bash
+export SELLAT_TRACE_ID=$(npx -y sellat-cli trace start "Report Q3 – ACME · trace" --agent-version 1.0.0 --id-only)
+npx -y sellat-cli trace step --type decision --detail decision_type=generate --file ./report.pdf --idempotency-key step-1
+npx -y sellat-cli trace end
+npx -y sellat-cli trace show --out trace.json        # the file a third party checks
+npx -y sellat-verify trace trace.json --fetch        # chain + every record's date, without Sellat
+```
+
+`sellat-verify trace` also reads the saved answer of `GET /traces/{id}`
+(the whole trace). Records wait a few minutes for their batch: until then it
+says «not anchored yet»; run it again.
+
 1. **Open it once**, at the start, and keep its id:
 
    ```bash
