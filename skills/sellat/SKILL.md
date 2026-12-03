@@ -91,7 +91,9 @@ npx -y sellat-cli stamp ./step.pdf --group "Order 1234" --name "2. Invoice sent"
 npx -y sellat-cli link "Order 1234"                    # one public link for the whole job
 ```
 
-Add `--json` to any command for machine-readable output.
+Add `--json` to any command for machine-readable output. Another Sellat
+server (a staging one, say) is `SELLAT_API_URL=https://<host>`; the same
+host serves its own API reference at `/developers/openapi.json`.
 
 ## Route B: no account, pay per call (x402)
 
@@ -203,7 +205,10 @@ of them. Needs Route A (an API key).
    The name must be new: a trace never reuses an existing group's name.
    `--agent-version` is required: your real version in semver, or the
    version of the script or workflow you are running — never a made-up one;
-   ask the user if you do not know it. Add
+   ask the user if you do not know it. A chat assistant with no version of
+   its own uses the version of the task: `1.0.0` the first time the user
+   asks for this job, raised when the job's instructions change — and says
+   so to the user. Add
    `--agent-id urn:agent:<something stable>` if you have a stable name. Never
    invent a principal: leave `--principal-*` out unless the user gave you
    one, and never use an email address as an id (it is refused: ids are
@@ -288,6 +293,33 @@ not say that nobody can change them, say that a change would show in the
 dates. It does not show that what you recorded is true, or that you
 recorded everything you did. The records follow the IETF draft «Agent
 Audit Trail»; never call the trace «compliant» or «certified» to it.
+
+### Without the CLI: the same trace over HTTP
+
+When you cannot run `npx`, call the API directly (base
+`https://sellat.app/api/v2`, header `Authorization: Bearer $SELLAT_API_TOKEN`):
+
+```bash
+# open: the answer's "id" is the trace
+curl -s $BASE/traces -H "$AUTH" -H "Content-Type: application/json" \
+  -d '{"name": "Report Q3 – ACME · trace", "agent_version": "1.0.0"}'
+# one step; with a file, send its hash ("file": {"hash", "name"}), never its bytes
+curl -s $BASE/traces/$ID/steps -H "$AUTH" -H "Content-Type: application/json" \
+  -H "Idempotency-Key: step-1" \
+  -d '{"action_type": "decision", "action_detail": {"decision_type": "generate_report"},
+       "file": {"hash": "<sha256 of the report>", "name": "report.pdf"}}'
+# close, then read every record back with the verdict
+curl -s -X POST $BASE/traces/$ID/close -H "$AUTH"
+curl -s "$BASE/traces/$ID?limit=500" -H "$AUTH"
+```
+
+To check what you read, without trusting the answer: each `record` is
+already in canonical form (RFC 8785); the SHA-256 of its UTF-8 bytes is its
+`record_sha256` and the next record's `prev_hash`. The close record's
+`session_hash` is the SHA-256 of every earlier `record_sha256` **as raw
+32-byte digests**, concatenated in order (not their hex text), and its
+`record_count` counts every record, itself included. Every field, status and
+limit is in `/developers/openapi.json`.
 
 ## Sealing an agent's own records
 
