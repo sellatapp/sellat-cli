@@ -6,7 +6,7 @@ compatibility: Requires Node.js 18.11+, network access to sellat.app and a Sella
 metadata:
   author: sellat
   homepage: https://sellat.app/sellat-trace
-  version: "1.0.0"
+  version: "1.0.1"
 ---
 
 # Sellat Trace: a verifiable record of an agent's work
@@ -44,7 +44,16 @@ cannot show that no step is missing.
    never touch it). Before recording something that keeps changing, tell the
    user in one or two plain sentences and let them choose custody or a frozen
    copy.
-5. **Say only what the record shows**: the last paragraph of «The record,
+5. **Record as you go, never at the end.** Open the record before your
+   first action. Then, after each action — a search, a page you open, a tool
+   you call, a decision — record it right away, before you start the next
+   one. Sellat stamps every step with the time it receives it (you cannot
+   send a time), so the times are the story of the work: steps sent in one
+   burst at the end read as a summary written afterwards, not as a record of
+   the work, and anyone can see it. If you can only reach the API at the end
+   of your turn, say so to the user instead of presenting the record as a
+   step-by-step one.
+6. **Say only what the record shows**: the last paragraph of «The record,
    step by step» says what that is.
 
 ## Set up
@@ -79,7 +88,7 @@ npx -y sellat-verify trace trace.json --fetch        # chain + every record's da
 (the whole trace). Records wait a few minutes for their batch: until then it
 says «not anchored yet»; run it again.
 
-1. **Open it once**, at the start, and keep its id:
+1. **Open it once**, before your first action, and keep its id:
 
    ```bash
    export SELLAT_TRACE_ID=$(npx -y sellat-cli trace start "Report Q3 – ACME · trace" --agent-version <your version> --id-only)
@@ -101,8 +110,10 @@ says «not anchored yet»; run it again.
    `trace step --file` uploads its file after recording the step. When you
    continue a trace someone else opened, `trace show` says whether it keeps
    originals; `--no-store` on a step keeps that one file local.
-2. **Record each step when it happens**, with the type that matches what you
-   did. `--type` is required and must be true:
+2. **Record each step when it happens** (rule 5): one action, one step,
+   sent before the next action — if you checked five sources, that is at
+   least five steps, each at its own time. Use the type that matches what
+   you did. `--type` is required and must be true:
 
    | You… | `--type` | required `--detail` |
    |---|---|---|
