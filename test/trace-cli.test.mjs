@@ -39,6 +39,13 @@ before(async () => {
           status: 200,
           json: api.view ?? { id: TRACE, name: 'Job', state: 'open', records: 1, keeps_originals: api.keeps, hidden: api.hidden, head: {}, record_list: [], next_from: null },
         };
+      } else if (request.method === 'POST' && url.pathname === `/api/v2/traces/${TRACE}/steps` && api.allowanceUsedUp) {
+        answer = {
+          status: 402,
+          json: { error: { code: 'payment_required', message: 'The free allowance of Sellat Trace is used up: 500 steps per account, once.', reason: 'free_steps_used_up', free_steps: { limit: 500, used: 500, remaining: 0 }, step_recorded: false } },
+        };
+      } else if (request.method === 'POST' && url.pathname === `/api/v2/traces/${TRACE}/close`) {
+        answer = { status: 402, json: { error: { code: 'payment_required', message: 'The trace is closed, but no qualified seal was left to put on it.', seals_remaining: 0, trace_state: 'closed' } } };
       } else if (request.method === 'POST' && url.pathname === `/api/v2/traces/${TRACE}/steps`) {
         const sent = JSON.parse(body.toString('utf8'));
         answer = {
@@ -85,7 +92,7 @@ before(async () => {
 after(() => server.close());
 
 beforeEach(() => {
-  api = { calls: [], keeps: false, replayed: false, inCustody: false, custodyDown: false, hidden: [], view: null, sealLost: false };
+  api = { calls: [], keeps: false, replayed: false, inCustody: false, custodyDown: false, hidden: [], view: null, sealLost: false, allowanceUsedUp: false };
 });
 
 function run(...args) {
@@ -271,7 +278,7 @@ test('trace show --out writes the steps hidden on the link as the link does; --w
   assert.match(mine.stdout, /keep this file to yourself/);
 
   const lines = await run('trace', 'show', '--out', join(dir, 'trace.jsonl'));
-  assert.equal(lines.status, 1);
+  assert.equal(lines.status, 2);
   assert.match(lines.stderr, /a \.jsonl cannot hide them/);
 });
 
@@ -290,5 +297,45 @@ test('an API that cannot be reached is one line, not a stack trace', async () =>
   assert.equal(status, 1);
   assert.match(stderr, /could not reach the Sellat API/);
   assert.doesNotMatch(stderr, /at .*\.mjs:\d+/);
+});
+
+// --- Third independent review (2026-12-03) --------------------------------------
+
+test('a used-up free allowance is said as such, never as «no seals left»', async () => {
+  api.allowanceUsedUp = true;
+  const out = await run(...STEP);
+  assert.equal(out.status, 1);
+  assert.match(out.stderr, /free allowance of Sellat Trace is used up/);
+  assert.doesNotMatch(out.stderr, /seals remaining|precios/);
+});
+
+test('trace end --qualified that closed without its seal exits 3, not the 1 of «not closed»', async () => {
+  const out = await run('trace', 'end', '--qualified');
+  assert.equal(out.status, 3);
+  assert.match(out.stderr, /the trace is closed, but its qualified seal was not issued/);
+});
+
+test('a wrong option is a usage error (2), one line, no stack trace', async () => {
+  const out = await run('trace', 'verify', 'x.json', '--offline');
+  assert.equal(out.status, 2);
+  assert.match(out.stderr, /error: .*--offline/);
+  assert.doesNotMatch(out.stderr, /at .*\.mjs:\d+/);
+  assert.equal((await run('trace', 'verify', 'a.json', 'b.json')).status, 2);
+});
+
+test('trace show --out saves nothing when the server does not say which steps its link hides', async () => {
+  api.view = { id: TRACE, name: 'Job', state: 'open', records: 0, head: {}, record_list: [], next_from: null };
+  const dir = mkdtempSync(join(tmpdir(), 'sellat-cli-hidden-'));
+  const out = await run('trace', 'show', '--out', join(dir, 'trace.json'));
+  assert.equal(out.status, 1);
+  assert.match(out.stderr, /did not say which steps its link hides/);
+  api.view = { ...api.view, hidden: ['2'] };
+  assert.equal((await run('trace', 'show', '--out', join(dir, 'trace.json'))).status, 1);
+});
+
+test('a step on a file that does not exist is one line, a usage error', async () => {
+  const out = await run(...STEP, '--file', '/nowhere/report.pdf');
+  assert.equal(out.status, 2);
+  assert.match(out.stderr, /cannot read \/nowhere\/report.pdf/);
 });
 

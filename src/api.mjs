@@ -54,7 +54,11 @@ export function createClient({
   const base = baseUrl.replace(/\/+$/, '');
 
   async function request(method, path, { body, rawBody, contentType, headers = {}, binary = false } = {}) {
+    // A server that accepts and never answers must not hang the command. Uploads of an
+    // original carry their own bytes and may take long: they are not timed out here.
+    const timeout = rawBody === undefined ? { signal: AbortSignal.timeout(120_000) } : {};
     const response = await fetchImpl(`${base}${path}`, {
+      ...timeout,
       method,
       headers: {
         Authorization: `Bearer ${token}`,
@@ -91,6 +95,14 @@ export function createClient({
       throw new SellatApiError('Invalid or revoked API token.', { status: 401, code: 'unauthorized' });
     }
     if (response.status === 402) {
+      // A trace's free steps used up is not a seal problem: buying seals does not bring them back.
+      if (error?.reason === 'free_steps_used_up') {
+        throw new SellatApiError(message ?? 'The free Sellat Trace steps of this account are used up.', {
+          status: 402,
+          code: 'free_steps_used_up',
+          details: error,
+        });
+      }
       const remaining = error?.seals_remaining ?? 0;
       throw new SellatApiError(
         `${message ?? 'No qualified seals left.'} (seals remaining: ${remaining}) → ${error?.buy_url ?? 'https://sellat.app/precios'}`,
@@ -112,6 +124,10 @@ export function createClient({
         code,
         details: typeof error === 'object' ? error : undefined,
       });
+    }
+    // A success with a body that is not JSON (cut, or not the API) is not an answer.
+    if (payload === null || typeof payload !== 'object') {
+      throw new SellatApiError(`The API answered HTTP ${response.status} with a body that is not JSON.`, { status: response.status, code: 'bad_answer' });
     }
 
     return payload;

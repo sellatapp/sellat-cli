@@ -19,9 +19,10 @@ Accepted. Anchored in minutes — track it with: sellat watch 6f2c9b1e-0d1a-4b9f
 ```
 
 `sellat-cli` talks to the [SELLAT](https://sellat.app) API v2, which is
-**hash-only by design**: your file is hashed locally with SHA-256 and only
-that fingerprint is submitted. The bytes never leave your machine — unless
-you explicitly ask for custody with `--store`.
+**hash-only by design**: your file is hashed locally with SHA-256, and what is
+sent is that fingerprint with the file's name, size and type. The bytes never
+leave your machine unless you ask for custody: `--store`, `original put`, or
+a trace opened with `--store`, which says so before each upload.
 
 What you get for one hash:
 
@@ -203,14 +204,15 @@ $ npx sellat-verify trace report-q3.json --fetch   # the chain and its date, wit
   its original was not kept (run the same command again with the same
   `--idempotency-key` to finish it), or its file's qualified seal was not
   issued (`sellat seal <file id>` adds it later).
-- Each record is anchored by its own proof, at your plan's speed. `trace show`
-  recomputes every hash on your machine and compares the head with the one
-  the server states; `trace verify` does the same on a saved file. Both exit
-  1 when the chain is broken
-  (`trace verify`: 0 closed, 4 open, 1 broken, 2 file not found, as in
-  `sellat-verify trace`; `trace end` also exits 1 if the trace read back is
-  not closed). That shows the records are consistent, **not when they
-  existed**: for the date, save the trace with `--out trace.json` — it keeps
+- Each record is anchored by its own proof within minutes, on every plan.
+  `trace show` recomputes every hash on your machine and compares the head
+  with the one the server states; `trace verify` does the same on a saved
+  file. Both exit 1 when the chain is broken (`trace verify`: 0 closed, 4
+  open, 1 broken or not a trace, 2 file not found or wrong usage, as in
+  `sellat-verify trace`; `trace end` exits 1 if the trace read back is not
+  closed, and 3 if it closed without the qualified seal it asked for). That
+  shows the records are consistent, **not when they existed**: for the
+  dates, save the trace with `--out trace.json` — it keeps
   every record's proof id, and writes the steps hidden on the link as the
   link does, place and hash only (`--with-hidden` keeps them in full, for
   you only) — and run
@@ -228,7 +230,7 @@ $ npx sellat-verify trace report-q3.json --fetch   # the chain and its date, wit
 - Opening and closing are free. A free account records a fixed number of
   steps in all, once — it does not renew; `sellat account` shows what is
   left — and the API answers `402` when it is used up. Open traces can
-  still be closed. A paid account has no such total.
+  still be closed. The Pro account has no such total.
 - `trace end --qualified` also seals the close record with the qualified
   eIDAS timestamp (RFC 3161). The close record commits to every record, so
   one seal covers the whole trace; it spends one seal of your account, and

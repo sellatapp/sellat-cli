@@ -218,6 +218,6 @@ test('src/trace.mjs is the same file in sellat-cli and sellat-verify', async () 
   const { createHash } = await import('node:crypto');
   const { readFileSync } = await import('node:fs');
   const source = readFileSync(new URL('../src/trace.mjs', import.meta.url));
-  assert.equal(createHash('sha256').update(source).digest('hex'), 'ead41d737701961f224c19c0e36309324b8485797917ad8216200c870e171a2e');
+  assert.equal(createHash('sha256').update(source).digest('hex'), 'f30c8ecde2160ab70a568f0c708534460d3626f8c04724f72c0b52ea8adf8f9c');
 });
 

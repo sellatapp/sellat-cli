@@ -275,13 +275,18 @@ of them. Needs Route A (an API key).
    (hidden steps are written as on the link: place and hash; never pass on a
    file saved with `--with-hidden`), then
    `npx -y sellat-verify trace trace.json --fetch`, which recomputes the
-   chain and reads its date from the public network (exit 0 verified, 4
-   intact but open or not dated yet, 3 no node reachable, 1 failed).
-   `trace verify` alone checks the chain, not the date.
+   chain and dates every record from the public network (exit 0 verified;
+   4 intact but open, not dated yet, or a record anchored long after the
+   time it states; 3 no node reachable; 1 failed). `trace verify` alone
+   checks the chain, not the dates. `trace end` exits 3 when the trace
+   closed but its qualified seal was not issued: tell the user.
 
-Be accurate: the trace shows what you **recorded**, in that order, and that
-none of it changed. It does not show that what you recorded is true, or that
-you recorded everything you did. The records follow the IETF draft «Agent
+Be accurate: the trace shows what you **recorded**, in that order, and when
+each record existed at the latest — each is anchored within minutes, so a
+version rewritten later would carry later dates. Records are not signed: do
+not say that nobody can change them, say that a change would show in the
+dates. It does not show that what you recorded is true, or that you
+recorded everything you did. The records follow the IETF draft «Agent
 Audit Trail»; never call the trace «compliant» or «certified» to it.
 
 ## Sealing an agent's own records

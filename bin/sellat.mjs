@@ -35,6 +35,11 @@ Usage:
   sellat trace verify <file>              check an exported trace offline (.jsonl, or a link's trace.json)
                                           exit 0 closed and intact · 4 intact but open · 1 broken · 2 file not found
 
+Exit codes of "trace step": 3 when the step is recorded but something asked
+for was not done (its original not kept, its file's seal not issued).
+"trace end": 1 when the trace read back is not closed, 3 when it closed but
+its qualified seal was not issued. Any command: 2 for a wrong option.
+
 The file is hashed locally and its bytes never leave your machine, unless you
 ask for custody: "--store", "original put", or a trace opened with "--store",
 which keeps the original of every step (each step says so before uploading;
@@ -79,7 +84,30 @@ Configuration:
   SELLAT_API_URL     API base URL (default: https://sellat.app)
 `;
 
-const { values, positionals } = parseArgs({
+/**
+ * Everything this command prints passes through here: control characters
+ * (terminal escapes) and the marks that reorder or break a line (bidi
+ * overrides, line and paragraph separators) become spaces, wherever the text
+ * came from — the server, a file, a proof. Newlines and tabs this program
+ * writes itself are kept (third review: print paths were still raw).
+ */
+const UNSAFE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u2028\u2029]/g;
+for (const stream of ['log', 'error']) {
+  const write = console[stream].bind(console);
+  console[stream] = (...parts) => write(...parts.map((part) => (typeof part === 'string' ? part.replace(UNSAFE, ' ') : part)));
+}
+
+/** A wrong option is a usage error (2), never a stack trace read as «broken» (1). */
+function parseOptions(config) {
+  try {
+    return parseArgs(config);
+  } catch (error) {
+    console.error(`error: ${error.message}. See: sellat --help`);
+    process.exit(2);
+  }
+}
+
+const { values, positionals } = parseOptions({
   options: {
     name: { type: 'string' },
     label: { type: 'string' }, // 0.1.x spelling of --name
@@ -133,7 +161,7 @@ if (values.help || !command) {
  * (terminal escapes included) become spaces, so nothing received can steer the
  * terminal or fake a line such as «chain intact» (second review, R14).
  */
-const plain = (value) => String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
+const plain = (value) => String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u2028\u2029]/g, ' ');
 
 function fail(message) {
   console.error(`error: ${plain(message)}`);
@@ -147,10 +175,12 @@ function failUsage(message) {
 }
 
 function makeClient() {
+  const baseUrl = process.env.SELLAT_API_URL ?? 'https://sellat.app';
+  if (!/^https?:\/\/[^/\s]+/i.test(baseUrl)) fail(`SELLAT_API_URL must start with https:// (got "${baseUrl}").`);
   try {
     return createClient({
       token: values.token ?? process.env.SELLAT_API_TOKEN,
-      baseUrl: process.env.SELLAT_API_URL ?? 'https://sellat.app',
+      baseUrl,
     });
   } catch (error) {
     fail(error.message);
@@ -421,9 +451,10 @@ async function traceCommand([action, ...rest]) {
     if (values.json) {
       console.log(JSON.stringify({ ...result, original: stored?.original ?? result.file?.original ?? null, original_error: storeProblem }, null, 2));
     } else {
-      console.log(`record    #${plain(result.sequence)} ${plain(result.record.action_type)} · ${plain(result.record.outcome)}${result.replayed ? ' (already recorded)' : ''}`);
-      console.log(`hash      ${result.record_sha256}`);
-      console.log(`after     ${short(result.record.prev_hash)}`);
+      const record = result.record ?? {};
+      console.log(`record    #${plain(result.sequence)} ${plain(record.action_type)} · ${plain(record.outcome)}${result.replayed ? ' (already recorded)' : ''}`);
+      console.log(`hash      ${plain(result.record_sha256)}`);
+      console.log(`after     ${plain(short(record.prev_hash))}`);
       if (result.file) console.log(`file      ${plain(result.file.id)}  ${plain(result.file.name)}`);
       if (stored || alreadyKept) console.log(`original  in custody (${(stored ?? result.file).original?.size_bytes ?? file?.size ?? '?'} bytes)`);
       else if (values.file && !keep) console.log('original  stays on this machine: its bytes were not sent. Keep it exactly as it is.');
@@ -440,7 +471,18 @@ async function traceCommand([action, ...rest]) {
     }
   } else if (action === 'end') {
     const id = traceIdFrom(rest[0]);
-    const closed = await client.closeTrace(id, { qualified: values.qualified === true });
+    let closed;
+    try {
+      closed = await client.closeTrace(id, { qualified: values.qualified === true });
+    } catch (error) {
+      // Closed, but its seal did not come out: like a step whose seal was not issued, exit 3,
+      // never the 1 of «not closed» (third review).
+      if (error instanceof SellatApiError && error.details?.trace_state === 'closed') {
+        console.error(`warning: the trace is closed, but its qualified seal was not issued: ${error.message} — "sellat trace end --qualified" again when there is a seal to spend.`);
+        process.exit(3);
+      }
+      throw error;
+    }
     // The answer carries only the close record: the chain is read back and checked here.
     const { view, verdict } = await fetchAndCheck(client, id);
     if (values.json) console.log(JSON.stringify({ ...closed, checked_here: verdict }, null, 2));
@@ -466,11 +508,19 @@ async function traceCommand([action, ...rest]) {
     const writes = values.out && verdict.integrity === 'intact';
     // The file is what gets passed on: a step hidden on the link stays hidden in it, unless the
     // owner asks for the full copy. A .jsonl has no way to hide one (second review, R4).
-    const hiddenNow = new Set(view.hidden ?? []);
+    // Fail closed: without a list of positions it cannot be told what the link hides (third review).
+    const hiddenList = view.hidden;
+    const hiddenKnown = Array.isArray(hiddenList) && hiddenList.every((value) => Number.isSafeInteger(value) && value >= 0);
+    if (values.out && !hiddenKnown && !values['with-hidden']) {
+      fail('the server did not say which steps its link hides, so nothing was saved: add --with-hidden for a full copy you keep to yourself.');
+    }
+    const hiddenNow = new Set(hiddenKnown ? hiddenList : []);
     const withhold = values['with-hidden'] ? new Set() : hiddenNow;
     if (writes && values.out.endsWith('.jsonl') && withhold.size) {
-      fail(`${hiddenNow.size} step(s) are hidden on the link and a .jsonl cannot hide them: save as .json, or add --with-hidden for a full copy you keep to yourself.`);
+      failUsage(`${hiddenNow.size} step(s) are hidden on the link and a .jsonl cannot hide them: save as .json, or add --with-hidden for a full copy you keep to yourself.`);
     }
+    // What was written as hidden, counted from the rows themselves, not from the list.
+    const writtenHidden = rows.filter((row) => withhold.has(row.sequence)).map((row) => row.sequence);
     if (writes) {
       writeFileSync(values.out, values.out.endsWith('.jsonl') ? toJsonl(rows) : toExport(view, rows, withhold));
     }
@@ -480,19 +530,19 @@ async function traceCommand([action, ...rest]) {
       printTrace(view);
       if (view.keeps_originals) console.log('originals kept in custody: every "trace step --file" uploads its file');
       console.log('');
-      const hidden = new Set(view.hidden ?? []);
+      const hidden = hiddenNow;
       for (const row of rows) {
-        const r = row.record;
+        const r = row.record ?? {};
         const what = r.action_type === 'lifecycle' ? r.action_detail?.event : `${r.action_type} · ${r.outcome}`;
         console.log(`#${plain(row.sequence).padEnd(4)} ${plain(r.timestamp)}  ${plain(what)}${r.output_hash ? `  file ${plain(short(r.output_hash))}` : ''}${hidden.has(row.sequence) ? '  (hidden on the link)' : ''}`);
       }
       console.log('');
       printVerdict(verdict, 'checked  ');
       console.log('          (every hash recomputed here. This shows the records are consistent, not when they existed:');
-      console.log('           for the date, save it with --out trace.json and run: npx sellat-verify trace trace.json --fetch)');
+      console.log('           for the dates, save it with --out trace.json and run: npx sellat-verify trace trace.json --fetch)');
       if (writes) {
         console.log(`saved     ${values.out}`);
-        if (withhold.size) console.log(`          steps ${[...withhold].join(', ')} written as on the link: place and hash, no content. --with-hidden keeps them, for you only.`);
+        if (writtenHidden.length) console.log(`          steps ${writtenHidden.join(', ')} written as on the link: place and hash, no content. --with-hidden keeps them, for you only.`);
         else if (hiddenNow.size) console.log(`          with steps ${[...hiddenNow].join(', ')} in full, though the link hides them: keep this file to yourself.`);
       }
       else if (values.out) console.log(`not saved ${values.out}: the chain does not hold.`);
@@ -510,6 +560,7 @@ async function traceCommand([action, ...rest]) {
     // The set is replaced, so what was hidden and is not named here shows again: said, not implied.
     const before = new Set((await client.trace(id, { limit: 1 })).hidden ?? []);
     const result = await client.hideTraceSteps(id, sequences);
+    if (!Array.isArray(result.hidden)) fail('the server did not say which steps are hidden now: check with "sellat trace show".');
     const shownAgain = [...before].filter((sequence) => !result.hidden.includes(sequence));
     if (values.json) console.log(JSON.stringify({ ...result, shown_again: shownAgain }, null, 2));
     else {
@@ -522,6 +573,7 @@ async function traceCommand([action, ...rest]) {
   } else if (action === 'verify') {
     const [path] = rest;
     if (!path) failUsage('trace verify needs a file: the trace.json of "sellat trace show --out" or of a shared link, or a .jsonl of records.');
+    if (rest.length > 1) failUsage('trace verify checks one file at a time.');
     let raw;
     try {
       raw = readFileSync(path, 'utf8');
@@ -713,6 +765,13 @@ try {
   // The API could not be reached: said in one line, not a stack trace (second review, R10).
   if (error instanceof TypeError && /fetch/i.test(error.message)) {
     fail(`could not reach the Sellat API: ${error.cause?.code ?? error.cause?.message ?? error.message}`);
+  }
+  if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+    fail('the Sellat API did not answer in time. Retry; a step sent with --idempotency-key is never written twice.');
+  }
+  // A file named on the command line that cannot be read: one line, a usage error (third review).
+  if (error?.code === 'ENOENT' || error?.code === 'EACCES' || error?.code === 'EISDIR') {
+    failUsage(`cannot read ${error.path ?? 'the file'}: ${error.code}`);
   }
   throw error;
 }
