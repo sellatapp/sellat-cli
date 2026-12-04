@@ -186,14 +186,33 @@ $ sellat trace step --type decision --detail decision_type=generate --file repor
 $ sellat trace end
 $ sellat trace show --out report-q3.json
 checked   chain intact · closed (4 records)
-$ npx sellat-verify trace report-q3.json --fetch   # the chain and its date, without trusting Sellat
+          signed: 4 record(s) carry their recorder's signature, each checked against the keys this CLI carries.
+receipts  4 of 4 kept on this machine are the record at their place.
+$ npx sellat-verify trace report-q3.json --fetch   # the chain, the signatures and the dates, without trusting Sellat
 ```
 
 - The records follow the IETF Internet-Draft **Agent Audit Trail**
   (`draft-sharif-agent-audit-trail-09`): its fields, its `prev_hash` over
-  RFC 8785 (JCS) JSON, its genesis and close records. It is a draft, not a
-  standard, and Sellat does not sign records yet (the draft asks an
-  independent recorder to).
+  RFC 8785 (JCS) JSON, its genesis and close records, and its signature:
+  Sellat signs every record when it arrives (ES256, §6.2), as the draft asks
+  of an independent recorder (§5.2). It is a draft, not a standard.
+- **Receipts.** The answer to `trace start`, `trace step` and `trace end` is
+  the signed record itself, and the CLI keeps each one in
+  `~/.sellat/receipts/<trace-id>.jsonl` (readable by you only;
+  `SELLAT_RECEIPTS_DIR` moves them, `SELLAT_RECEIPTS=off` keeps none).
+  Whenever it reads the trace back (`trace end`, `trace show`, `trace
+  verify`) it compares them with it: a trace shown later with another record
+  at some place, or cut short, is `BROKEN … receipt`, exit 1. A signature
+  shows who wrote a record; a receipt is what shows it was not written again
+  afterwards. `sellat trace receipts` says where the file is; hand it to
+  whoever must check the work (`npx sellat-verify trace trace.json --fetch
+  --receipts=<file>`). It holds what each step said, hidden on the link or
+  not: keep it as you keep the work.
+- **When Sellat cannot sign** it writes nothing and answers
+  `signing_unavailable`; the CLI sends the same request again by itself (up
+  to four times, a few seconds apart, saying so on stderr). A step always
+  carries an `Idempotency-Key` — yours, or one the CLI makes — so a request
+  sent again is never a second record.
 - `--type` is required: `tool_call`, `tool_response`, `decision`,
   `delegation`, `escalation` or `error`, each with the `--detail` keys the
   draft requires. Use `--detail-json` for numbers and booleans.

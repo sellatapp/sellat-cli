@@ -6,7 +6,7 @@ compatibility: Requires Node.js 18.11+, network access to sellat.app and a Sella
 metadata:
   author: sellat
   homepage: https://sellat.app/sellat-trace
-  version: "1.2.0"
+  version: "1.3.0"
 ---
 
 # Sellat Trace: a verifiable record of an agent's work
@@ -27,15 +27,19 @@ metadata:
    documents — their SHA-256, never the text.
 6. **If you can only reach Sellat after the work is done, tell the user:**
    the record then shows when you wrote it, not when you worked.
+7. **Tell the user where the receipts are**
+   (`npx -y sellat-cli trace receipts`): the records Sellat signed, kept on
+   this machine as you worked.
 
 The same over HTTP: «Without the CLI», below. The rest of this file is the
 detail of each point.
 
 A Sellat Trace record is a chain of steps. Each step is a JSON record (IETF
 draft «Agent Audit Trail») that carries the SHA-256 of the step before it;
-each is anchored on Polygon in Sellat's five-minute batch; the close record
-commits to all of them. A third party checks the chain and every step's date
-with `sellat-verify`, without an account and without trusting Sellat.
+each is signed by Sellat when it arrives and anchored on Polygon in Sellat's
+five-minute batch; the close record commits to all of them. A third party
+checks the chain, every signature and every step's date with
+`sellat-verify`, without an account and without trusting Sellat.
 
 Sellat Trace and the `sellat` skill are two different things: the `sellat`
 skill makes one proof of a file, or a group of separate proofs behind one
@@ -234,6 +238,25 @@ dates. It does not show that what you recorded is true, or that you
 recorded everything you did. The records follow the IETF draft «Agent
 Audit Trail»; never call the trace «compliant» or «certified» to it.
 
+### Receipts, and a step that is refused
+
+Sellat signs every record when it arrives, and the answer to each call is
+that signed record: a **receipt**. The CLI keeps them by itself, one file per
+record of work (`~/.sellat/receipts/<trace-id>.jsonl`), and compares them
+with the record each time it reads it back. They are what lets the user show,
+later, that the record was not written again after the fact — so:
+
+- when you finish, run `npx -y sellat-cli trace receipts` and tell the user
+  where the file is, and that it holds what every step said (hidden on the
+  link or not): it is kept like the work itself, and is never deleted;
+- never set `SELLAT_RECEIPTS=off` unless the user asks.
+
+When Sellat cannot sign for a moment it records **nothing** and answers
+`signing_unavailable`. The CLI waits a few seconds and sends the same step
+again by itself. If it still gives up, the step is not in the record: send
+that same step again before going on — never skip it, and never write it
+down later as if it had been recorded then.
+
 ### Without the CLI: the same trace over HTTP
 
 When you cannot run `npx`, call the API directly (base
@@ -260,6 +283,13 @@ already in canonical form (RFC 8785); the SHA-256 of its UTF-8 bytes is its
 32-byte digests**, concatenated in order (not their hex text), and its
 `record_count` counts every record, itself included. Every field, status and
 limit is in `/developers/openapi.json`.
+
+Over HTTP the receipts are yours to keep: the `record` in each answer —
+open, every step, close — carries Sellat's `signature`. Save each one as it
+comes, one per line in a file, and hand that file to the user at the end. A
+`503` with `"code": "signing_unavailable"` means nothing was recorded: wait
+the seconds it says (`retry_after_seconds`) and send the same request again
+with the same `Idempotency-Key`.
 
 ## Links
 
