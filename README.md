@@ -186,7 +186,7 @@ $ sellat trace step --type decision --detail decision_type=generate --file repor
 $ sellat trace end
 $ sellat trace show --out report-q3.json
 checked   chain intact · closed (4 records)
-          signed: 4 record(s) carry their recorder's signature, each checked against the keys this CLI carries.
+          signed: 4 record(s) carry the signature of «https://sellat.app», each checked against the keys this CLI carries.
 receipts  4 of 4 kept on this machine are the record at their place.
 $ npx sellat-verify trace report-q3.json --fetch   # the chain, the signatures and the dates, without trusting Sellat
 ```
@@ -199,10 +199,15 @@ $ npx sellat-verify trace report-q3.json --fetch   # the chain, the signatures a
 - **Receipts.** The answer to `trace start`, `trace step` and `trace end` is
   the signed record itself, and the CLI keeps each one in
   `~/.sellat/receipts/<trace-id>.jsonl` (readable by you only;
-  `SELLAT_RECEIPTS_DIR` moves them, `SELLAT_RECEIPTS=off` keeps none).
-  Whenever it reads the trace back (`trace end`, `trace show`, `trace
-  verify`) it compares them with it: a trace shown later with another record
-  at some place, or cut short, is `BROKEN … receipt`, exit 1. A signature
+  `SELLAT_RECEIPTS_DIR` moves them, `SELLAT_RECEIPTS=off` keeps none). A
+  record is kept only if it is one: of that trace, and — when the CLI carries
+  its recorder's key — with a signature that verifies; otherwise it says so
+  and keeps nothing. Whenever it reads the trace back (`trace end`, `trace
+  show`, `trace verify`) it compares them with it, under the id you asked
+  for: a trace shown later with another record at some place, or cut short,
+  is `BROKEN … receipt`, exit 1. With none kept it says «none kept on this
+  machine for trace …», so silence is never read as agreement; a line of the
+  file that cannot be read is told, and does not hide the others. A signature
   shows who wrote a record; a receipt is what shows it was not written again
   afterwards. `sellat trace receipts` says where the file is; hand it to
   whoever must check the work (`npx sellat-verify trace trace.json --fetch
@@ -211,8 +216,9 @@ $ npx sellat-verify trace report-q3.json --fetch   # the chain, the signatures a
 - **When Sellat cannot sign** it writes nothing and answers
   `signing_unavailable`; the CLI sends the same request again by itself (up
   to four times, a few seconds apart, saying so on stderr). A step always
-  carries an `Idempotency-Key` — yours, or one the CLI makes — so a request
-  sent again is never a second record.
+  carries an `Idempotency-Key` — yours, or one the CLI makes and names when
+  it asks you to send the step again — so a request sent again is never a
+  second record.
 - `--type` is required: `tool_call`, `tool_response`, `decision`,
   `delegation`, `escalation` or `error`, each with the `--detail` keys the
   draft requires. Use `--detail-json` for numbers and booleans.

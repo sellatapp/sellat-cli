@@ -34,7 +34,8 @@ before(async () => {
       const url = new URL(request.url, 'http://x');
       api.calls.push({ method: request.method, path: url.pathname + url.search, body });
       let answer = { status: 404, json: { error: { code: 'not_found', message: 'nope' } } };
-      if (request.method === 'GET' && url.pathname === `/api/v2/traces/${TRACE}`) {
+      // A test may serve a whole trace of its own: it is then asked for by that trace's id.
+      if (request.method === 'GET' && url.pathname === `/api/v2/traces/${api.view?.id ?? TRACE}`) {
         answer = {
           status: 200,
           json: api.view ?? { id: TRACE, name: 'Job', state: 'open', records: 1, keeps_originals: api.keeps, hidden: api.hidden, head: {}, record_list: [], next_from: null },
@@ -251,8 +252,10 @@ test('trace verify: a file that is not there is a usage error (2), a file that i
 test('trace show --out writes the steps hidden on the link as the link does; --with-hidden keeps them', async () => {
   const records = fromJsonl(readFileSync(new URL('./fixtures/closed-trace.jsonl', import.meta.url), 'utf8'));
   const rows = records.map((record, sequence) => ({ sequence, record, record_sha256: recordHash(record), proof_id: `p${sequence}` }));
+  // A trace's id is the session its records name: the CLI refuses an answer where they differ.
+  const fixtureId = records[0].session_id;
   api.view = {
-    id: TRACE,
+    id: fixtureId,
     name: 'Job',
     state: 'closed',
     records: rows.length,
@@ -263,7 +266,7 @@ test('trace show --out writes the steps hidden on the link as the link does; --w
   };
   const dir = mkdtempSync(join(tmpdir(), 'sellat-cli-show-'));
   const shared = join(dir, 'trace.json');
-  const out = await run('trace', 'show', '--out', shared);
+  const out = await run('trace', 'show', fixtureId, '--out', shared);
   assert.equal(out.status, 0, out.stderr);
   const saved = JSON.parse(readFileSync(shared, 'utf8'));
   assert.deepEqual(saved.entries[2], { withheld: { sequence_number: 2, record_sha256: rows[2].record_sha256 } });
@@ -272,12 +275,12 @@ test('trace show --out writes the steps hidden on the link as the link does; --w
   assert.match(out.stdout, /steps 2 written as on the link/);
 
   const full = join(dir, 'full.json');
-  const mine = await run('trace', 'show', '--out', full, '--with-hidden');
+  const mine = await run('trace', 'show', fixtureId, '--out', full, '--with-hidden');
   assert.equal(mine.status, 0, mine.stderr);
   assert.ok('record' in JSON.parse(readFileSync(full, 'utf8')).entries[2]);
   assert.match(mine.stdout, /keep this file to yourself/);
 
-  const lines = await run('trace', 'show', '--out', join(dir, 'trace.jsonl'));
+  const lines = await run('trace', 'show', fixtureId, '--out', join(dir, 'trace.jsonl'));
   assert.equal(lines.status, 2);
   assert.match(lines.stderr, /a \.jsonl cannot hide them/);
 });

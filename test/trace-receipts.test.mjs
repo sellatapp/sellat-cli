@@ -38,7 +38,7 @@ test('a receipt is kept once, in a file only its owner reads; an unsigned record
   // A step sent again answers the record already written: still one receipt.
   assert.deepEqual(keepReceipt(TRACE, RECORDS[0], env), { kept: false, why: 'already', path: first.path });
   assert.equal(keepReceipt(TRACE, RECORDS[1], env).kept, true);
-  assert.deepEqual(readReceipts(TRACE, env), RECORDS.slice(0, 2));
+  assert.deepEqual(readReceipts(TRACE, env), { records: RECORDS.slice(0, 2), unreadable: 0, path: first.path });
   // The bytes kept are the record's canonical bytes: its hash can be taken from the file.
   assert.equal(readFileSync(first.path, 'utf8'), `${jcs(RECORDS[0])}\n${jcs(RECORDS[1])}\n`);
 
@@ -52,7 +52,7 @@ test('receipts can be moved or switched off, a trace id is never a path, and a f
   assert.deepEqual(keepReceipt(TRACE, RECORDS[0], { SELLAT_RECEIPTS: 'off' }), { kept: false, why: 'off' });
   assert.match(receiptsDir({}), /\.sellat[/\\]receipts$/);
   assert.equal(receiptsPath('../../etc/passwd', { SELLAT_RECEIPTS_DIR: '/tmp/x' }), null);
-  assert.deepEqual(readReceipts('not-an-id', { SELLAT_RECEIPTS_DIR: '/tmp/x' }), []);
+  assert.deepEqual(readReceipts('not-an-id', { SELLAT_RECEIPTS_DIR: '/tmp/x' }), { records: [], unreadable: 0, path: null });
   // A directory that cannot be made: the step was recorded all the same.
   const file = join(scratch(), 'a-file');
   writeFileSync(file, 'x');
@@ -174,11 +174,11 @@ before(async () => {
       } else if (request.method === 'POST' && url.pathname === '/api/v2/traces') {
         answer = { status: 201, json: { ...viewOf(RECORDS.slice(0, 1)) } };
       } else if (request.method === 'POST' && url.pathname === `/api/v2/traces/${TRACE}/steps`) {
-        answer = { status: 201, json: { trace: { id: TRACE, keeps_originals: false }, ...rowsOf(RECORDS)[api.step], file: null } };
+        answer = { status: 201, json: { trace: { id: TRACE, keeps_originals: false }, ...rowsOf(RECORDS)[api.step], ...(api.stepRecord ? { record: api.stepRecord } : {}), file: null } };
       } else if (request.method === 'POST' && url.pathname === `/api/v2/traces/${TRACE}/close`) {
         answer = { status: 201, json: { ...viewOf(RECORDS), record_list: rowsOf(RECORDS).slice(-1) } };
       } else if (request.method === 'GET' && url.pathname === `/api/v2/traces/${TRACE}`) {
-        answer = { status: 200, json: viewOf(api.shown) };
+        answer = { status: 200, json: { ...viewOf(api.shown), ...(api.viewId ? { id: api.viewId } : {}) } };
       }
       response.statusCode = answer.status;
       response.setHeader('content-type', 'application/json');
@@ -193,7 +193,7 @@ after(() => server.close());
 
 let receipts;
 beforeEach(() => {
-  api = { calls: [], refusals: 0, step: 1, shown: RECORDS };
+  api = { calls: [], refusals: 0, step: 1, shown: RECORDS, stepRecord: null, viewId: null };
   receipts = join(scratch(), 'receipts');
 });
 
@@ -217,7 +217,7 @@ test('start, step and end each keep the signed record they were answered with', 
   const started = await run(['trace', 'start', 'Signing test', '--agent-version', '1.0.0']);
   assert.equal(started.status, 0, started.stderr);
   assert.match(started.stdout, new RegExp(`receipt   kept in ${file().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
-  assert.deepEqual(readReceipts(TRACE, { SELLAT_RECEIPTS_DIR: receipts }), RECORDS.slice(0, 1));
+  assert.deepEqual(readReceipts(TRACE, { SELLAT_RECEIPTS_DIR: receipts }).records, RECORDS.slice(0, 1));
 
   const stepped = await run(STEP);
   assert.equal(stepped.status, 0, stepped.stderr);
@@ -225,9 +225,10 @@ test('start, step and end each keep the signed record they were answered with', 
 
   const ended = await run(['trace', 'end']);
   assert.equal(ended.status, 0, ended.stdout + ended.stderr);
-  assert.deepEqual(readReceipts(TRACE, { SELLAT_RECEIPTS_DIR: receipts }), [RECORDS[0], RECORDS[1], RECORDS[6]]);
+  assert.deepEqual(readReceipts(TRACE, { SELLAT_RECEIPTS_DIR: receipts }).records, [RECORDS[0], RECORDS[1], RECORDS[6]]);
   // Read back and checked here: signed by the staging key, and the three receipts are those records.
-  assert.match(ended.stdout, /signed: 7 record\(s\) carry their recorder's signature/);
+  assert.match(ended.stdout, /signed: 7 record\(s\) carry the signature of «https:\/\/staging\.sellat\.app», each checked against the keys this CLI carries/);
+  assert.match(ended.stdout, /is a deployment for trials, not the service/);
   assert.match(ended.stdout, /receipts  3 of 3 kept on this machine are the record at their place/);
 });
 
@@ -252,7 +253,7 @@ test('SELLAT_RECEIPTS=off keeps none and says nothing; "trace receipts" tells wh
   assert.equal(listed.status, 0);
   assert.match(listed.stdout, /receipts  1 kept for this trace/);
   assert.ok(listed.stdout.includes(file()));
-  assert.deepEqual(JSON.parse((await run(['trace', 'receipts', '--json'])).stdout), { trace_id: TRACE, path: file(), receipts: 1 });
+  assert.deepEqual(JSON.parse((await run(['trace', 'receipts', '--json'])).stdout), { trace_id: TRACE, path: file(), receipts: 1, unreadable_lines: 0 });
 });
 
 test('a trace shown without a record this machine holds a receipt for is BROKEN, exit 1', async () => {
@@ -304,4 +305,91 @@ test('while Sellat cannot sign, the command waits and sends the same step again;
   assert.match(sent[0].key, /^[0-9a-f-]{36}$/);
   assert.equal(sent[1].key, sent[0].key);
   assert.match(stepped.stdout, /receipt   kept in/);
+});
+
+// --- Independent review, 2026-12-04 -------------------------------------------------
+
+test('one line that cannot be read does not make the other receipts vanish, and the next one starts on its own line', async () => {
+  const env = { SELLAT_RECEIPTS_DIR: receipts };
+  keepReceipt(TRACE, RECORDS[5], env);
+  // A write cut short, as a full disk leaves it: half a record and no end of line.
+  writeFileSync(file(), readFileSync(file(), 'utf8') + jcs(RECORDS[6]).slice(0, 80));
+  assert.deepEqual(readReceipts(TRACE, env).records, [RECORDS[5]]);
+  assert.equal(readReceipts(TRACE, env).unreadable, 1);
+  assert.equal(keepReceipt(TRACE, RECORDS[1], env).kept, true);
+  assert.deepEqual(readReceipts(TRACE, env).records, [RECORDS[5], RECORDS[1]]);
+
+  // The receipt that is still readable still catches a trace cut short; the lost one is told.
+  api.shown = RECORDS.slice(0, 3);
+  const shown = await run(['trace', 'show']);
+  assert.equal(shown.status, 1, shown.stdout);
+  assert.match(shown.stdout, /BROKEN at record 5: receipt/);
+  api.shown = RECORDS;
+  const whole = await run(['trace', 'show']);
+  assert.match(whole.stdout, /warning   1 line\(s\) of .* cannot be read: those receipts are lost/);
+  assert.match(whole.stdout, /receipts  2 of 2 kept on this machine/);
+  assert.match((await run(['trace', 'receipts'])).stdout, /warning   1 line\(s\) of that file cannot be read/);
+});
+
+test('the server does not get to answer with another trace than the one asked for', async () => {
+  keepReceipt(TRACE, RECORDS[1], { SELLAT_RECEIPTS_DIR: receipts });
+  // Asked for TRACE, it answers a trace that calls itself something else: the receipts kept
+  // for TRACE would otherwise never be looked at.
+  api.viewId = '99999999-9999-4999-8999-999999999999';
+  const shown = await run(['trace', 'show']);
+  assert.equal(shown.status, 1, shown.stdout);
+  assert.match(shown.stdout, /BROKEN at record 0: other_trace/);
+});
+
+test('silence is never «compared, and they agree»: with no receipts held, it says so and for which trace', async () => {
+  const shown = await run(['trace', 'show']);
+  assert.equal(shown.status, 0, shown.stdout);
+  assert.match(shown.stdout, new RegExp(`receipts  none kept on this machine for trace ${TRACE}: nothing to compare it with`));
+
+  // A saved file is compared with the receipts of the trace it says it is — and says which one that is.
+  keepReceipt(TRACE, RECORDS[1], { SELLAT_RECEIPTS_DIR: receipts });
+  const saved = join(scratch(), 'trace.jsonl');
+  writeFileSync(saved, RECORDS.map(jcs).join('\n') + '\n');
+  assert.match((await run(['trace', 'verify', saved])).stdout, /receipts  1 of 1 kept on this machine/);
+});
+
+test('a record is kept as a receipt only if it is one: of this trace, with a signature that verifies', async () => {
+  // The answer carries an edited record with the signature of the real one.
+  api.stepRecord = { ...RECORDS[1], action_detail: { decision_type: 'edited' } };
+  const edited = await run(STEP);
+  assert.equal(edited.status, 0, edited.stderr);
+  assert.match(edited.stderr, /does not verify with its recorder's key: no receipt was kept/);
+  assert.equal(existsSync(file()), false);
+  assert.doesNotMatch(edited.stdout, /receipt   kept/);
+
+  // A genuine record, of some other trace: filed here it would contradict this trace for ever.
+  api.stepRecord = RECORDS[1];
+  const other = '22222222-2222-4222-8222-222222222222';
+  api.stepRecord = { ...RECORDS[1], session_id: other };
+  const foreign = await run(STEP);
+  assert.match(foreign.stderr, /carries a record of another trace \(22222222-2222-4222-8222-222222222222\): no receipt was kept/);
+  assert.equal(existsSync(file()), false);
+});
+
+test('a receipt that cannot be checked is not a full answer: trace verify exits 4, as sellat-verify does', async () => {
+  const env = { SELLAT_RECEIPTS_DIR: receipts };
+  keepReceipt(TRACE, RECORDS[1], env);
+  // Someone edited the file of receipts: that line proves nothing either way.
+  writeFileSync(file(), readFileSync(file(), 'utf8') + jcs({ ...RECORDS[2], action_detail: { decision_type: 'edited' } }) + '\n');
+  const saved = join(scratch(), 'trace.jsonl');
+  writeFileSync(saved, RECORDS.map(jcs).join('\n') + '\n');
+  const out = await run(['trace', 'verify', saved]);
+  assert.equal(out.status, 4, out.stdout);
+  assert.match(out.stdout, /receipts  1 of 2 kept on this machine are the record at their place \(1 could not be checked\)/);
+});
+
+test('a failed step names its key, so «send it again with the same key» can be done', async () => {
+  api.refusals = 10;
+  const out = await run(STEP);
+  assert.equal(out.status, 1);
+  // Four sendings, one key, and the server's own words at the end.
+  const sent = api.calls.filter((call) => call.path.endsWith('/steps'));
+  assert.equal(sent.length, 4);
+  assert.equal(new Set(sent.map((call) => call.key)).size, 1);
+  assert.match(out.stderr, /Nothing was recorded/);
 });
