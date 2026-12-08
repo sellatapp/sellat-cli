@@ -49,6 +49,8 @@ test('the fixture built by sellat-app verifies here as intact and closed', () =>
     anchorIndex: 4,
     linkedFrom: 0,
     headSha256: recordHash(records()[4]),
+    // Built before Sellat signed its records: `trace-signatures.test.mjs` has the signed ones.
+    signatures: { state: 'none', signed: 0, kids: [] },
   });
 });
 
@@ -187,7 +189,7 @@ test('the client opens, steps with only the hash of a file, closes and reads by 
   assert.deepEqual(read.map((row) => row.sequence), [0, 1]);
 });
 
-test('trace verify needs no account, and its exit code says closed (0), open (4) or broken (1)', () => {
+test('trace verify needs no account, and its exit code says intact (4 here: an unsigned chain of an unknown recorder), open (4) or broken (1)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'sellat-trace-'));
   const env = { ...process.env };
   delete env.SELLAT_API_TOKEN;
@@ -196,15 +198,19 @@ test('trace verify needs no account, and its exit code says closed (0), open (4)
     writeFileSync(file, content);
     return spawnSync(process.execPath, [bin, 'trace', 'verify', file], { env, encoding: 'utf8' });
   };
+  // The fixture is an unsigned chain whose recorder is not Sellat. Since Sellat signs its records
+  // (2026-12-08), that is intact but not a full answer: anyone can write one. A signed trace of a
+  // recorder this CLI carries is 0 (`trace-receipts.test.mjs`).
   const closed = run('closed.jsonl', FIXTURE);
-  assert.equal(closed.status, 0);
+  assert.equal(closed.status, 4);
   assert.match(closed.stdout, /chain intact · closed \(5 records\)/);
+  assert.match(closed.stdout, /not signed, and its recorder \(«https:\/\/sellat\.test»\) is not one this CLI knows/);
   assert.equal(run('open.jsonl', records().slice(0, 3).map(jcs).join('\n') + '\n').status, 4);
   const broken = run('broken.jsonl', FIXTURE.replace('"outcome":"success"', '"outcome":"failure"'));
   assert.equal(broken.status, 1);
   assert.match(broken.stdout, /BROKEN at record/);
   const exported = run('trace.json', toExport({ id: 'tr', name: 'Job', state: 'closed' }, rows()));
-  assert.equal(exported.status, 0);
+  assert.equal(exported.status, 4);
 });
 
 test('--help prints the trace commands', () => {
@@ -218,6 +224,6 @@ test('src/trace.mjs is the same file in sellat-cli and sellat-verify', async () 
   const { createHash } = await import('node:crypto');
   const { readFileSync } = await import('node:fs');
   const source = readFileSync(new URL('../src/trace.mjs', import.meta.url));
-  assert.equal(createHash('sha256').update(source).digest('hex'), '3c48aea769e0fdbf16dd79c37add9c2ee51c76b0c5e5f4814e6f77282a22a375');
+  assert.equal(createHash('sha256').update(source).digest('hex'), 'b2db86ca0f214106ce85be6e61a0f1ed22f094086cd7ce862949092d3145bab6');
 });
 

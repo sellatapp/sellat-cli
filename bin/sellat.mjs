@@ -1,10 +1,12 @@
 #!/usr/bin/env node
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createClient, isAnchored, isFailed, SellatApiError } from '../src/api.mjs';
-import { readTraceFile, toExport, toJsonl, verifyEntries, verifyRows } from '../src/trace.mjs';
+import { checkReceipts, readTraceFile, toExport, toJsonl, verifyEntries, verifyRows, verifySignature } from '../src/trace.mjs';
+import { trustedKeys } from '../src/trace-keys.mjs';
+import { keepReceipt, readReceipts, receiptsPath } from '../src/receipts.mjs';
 import { fileSize, mimeTypeFor, nameFromFilename, sha256File } from '../src/hash.mjs';
 
 const HELP = `sellat — proof of existence from your terminal (https://sellat.app)
@@ -33,7 +35,21 @@ Usage:
                                           with their proof ids, hidden steps as on the link (--with-hidden: in full, for you only)
   sellat trace hide <n> [<n>...] | --none [<trace-id>]   which steps the link hides (the whole set, replaced; says what shows again)
   sellat trace verify <file>              check an exported trace offline (.jsonl, or a link's trace.json)
-                                          exit 0 closed and intact · 4 intact but open · 1 broken · 2 file not found
+                                          exit 0 closed and intact · 4 intact but open, or not fully checked (a
+                                          signature or receipt this CLI cannot check, an unsigned trace whose
+                                          recorder signs or is unknown) · 1 broken · 2 file not found
+  sellat trace receipts [<trace-id>]      where this machine keeps the signed records it was handed, and how many
+
+Sellat signs every record of a trace when it arrives, and the answer to
+"trace start", "trace step" and "trace end" is that signed record. The CLI
+keeps each one as a receipt (~/.sellat/receipts/<trace-id>.jsonl, readable by
+you only; SELLAT_RECEIPTS_DIR moves them, SELLAT_RECEIPTS=off keeps none) —
+only a record of that trace whose signature verifies — and compares them
+with the trace whenever it reads it back: a trace shown later with another
+record at some place contradicts them. A receipt holds what the
+step said, hidden on the link or not: keep the file as you keep the work.
+When Sellat cannot sign for a moment it writes nothing and says so; the CLI
+sends the same request again by itself, a few times, before giving up.
 
 Exit codes of "trace step": 3 when the step is recorded but something asked
 for was not done (its original not kept, its file's seal not issued).
@@ -181,6 +197,9 @@ function makeClient() {
     return createClient({
       token: values.token ?? process.env.SELLAT_API_TOKEN,
       baseUrl,
+      // Said on stderr: the wait is not part of any output a program reads.
+      onSigningRetry: ({ attempt, attempts, waitSeconds }) =>
+        console.error(`waiting   Sellat could not sign right now and wrote nothing: sending it again in ${waitSeconds} s (${attempt + 1} of ${attempts})`),
     });
   } catch (error) {
     fail(error.message);
@@ -280,6 +299,9 @@ function save(result, fallbackName) {
 
 // --- Traces ----------------------------------------------------------------
 
+/** The Idempotency-Key of the step being sent, for the messages that ask to send it again. */
+let stepKey = null;
+
 /** A file kept in custody is read whole, once: no custody plan holds more than this. */
 const CUSTODY_READ_MAX = 256 * 1024 * 1024;
 
@@ -310,6 +332,11 @@ function stepDetail() {
 function printVerdict(verdict, label) {
   if (verdict.integrity !== 'intact') {
     console.log(`${label} BROKEN at record ${verdict.firstBroken.index}: ${verdict.firstBroken.problem}`);
+    if (verdict.firstBroken.problem === 'receipt') {
+      console.log('          The trace shown is not the one this machine was handed: a receipt kept here names another record at that place.');
+    } else if (verdict.firstBroken.problem === 'signature') {
+      console.log("          That record does not carry a valid signature of its recorder: it was changed, or was not written by it.");
+    }
     return;
   }
   const state =
@@ -317,6 +344,35 @@ function printVerdict(verdict, label) {
       ? 'closed'
       : 'open: without a close record nobody can tell whether records are missing at the end';
   console.log(`${label} chain intact · ${state} (${verdict.records} records)`);
+  const signs = verdict.signatures;
+  const who = verdict.recorder;
+  // Quoted, so an address that only looks like a known one shows what it is.
+  const recorder = who?.name ? `«${plain(who.name)}»` : 'a recorder it does not name';
+  if (signs?.state === 'verified') {
+    console.log(`          signed: ${signs.signed} record(s) carry the signature of ${recorder}, each checked against the keys this CLI carries.`);
+    if (who?.test) console.log(`          ${recorder} is a deployment for trials, not the service.`);
+  } else if (signs?.state === 'unchecked') {
+    console.log(`          signed with a key, or in a way, this CLI cannot check (${plain(signs.kids.join(', '))}): NOT checked.`);
+    console.log(who?.known ? '          Update sellat-cli: it may not carry the newest key yet.' : "          With the recorder's key document: npx sellat-verify trace <trace.json> --keys=<file>");
+  } else if (signs && !who?.known) {
+    console.log(`          not signed, and its recorder (${recorder}) is not one this CLI knows.`);
+  } else if (signs && who?.signingSince) {
+    console.log(`          not signed: it states a time before ${recorder} began to sign its records. Only its dates can show that:`);
+    console.log('          npx sellat-verify trace <trace.json> --fetch');
+  } else if (signs) {
+    console.log(`          not signed: ${recorder} does not sign its records.`);
+  }
+  const held = verdict.receipts;
+  if (held) {
+    if (held.unreadable) console.log(`warning   ${held.unreadable} line(s) of ${plain(held.path)} cannot be read: those receipts are lost.`);
+    if (held.receipts) {
+      const unchecked = held.problems.filter((one) => one.problem === 'unknown_key' || one.problem === 'bad_receipt').length;
+      console.log(`receipts  ${held.matched} of ${held.receipts} kept on this machine are the record at their place${unchecked ? ` (${unchecked} could not be checked)` : ''}.`);
+    } else if (signs?.state !== 'none') {
+      // Said, so that silence is never taken for «compared, and they agree».
+      console.log(`receipts  none kept on this machine for trace ${plain(held.traceId ?? '?')}: nothing to compare it with.`);
+    }
+  }
   if (verdict.withheld) {
     console.log(`          ${verdict.withheld} record(s) hidden by the owner: their place and hash are in the chain, their content was not checked.`);
     if (verdict.completeness !== 'closed' && verdict.linkedFrom > 0) {
@@ -325,8 +381,65 @@ function printVerdict(verdict, label) {
   }
 }
 
-/* The same codes as `sellat-verify trace`: 0 intact and closed, 4 intact but open, 1 broken. */
-const verdictCode = (verdict) => (verdict.integrity !== 'intact' ? 1 : verdict.completeness === 'closed' ? 0 : 4);
+/**
+ * The same codes as `sellat-verify trace`: 0 intact and closed, 4 intact but
+ * open or not fully checked, 1 broken. Not fully checked: a signature or a
+ * receipt that could not be checked, a receipts file with lines that cannot
+ * be read, an unsigned trace that claims to predate its recorder's
+ * signatures (only dates show that, and this command reads none), or — once
+ * some recorder known here signs — an unsigned trace of an unknown recorder.
+ */
+function verdictCode(verdict) {
+  if (verdict.integrity !== 'intact') return 1;
+  const held = verdict.receipts;
+  const receiptsUnchecked = Boolean(held && (held.unreadable || held.problems.length));
+  const unsigned = verdict.signatures?.state === 'none';
+  const who = verdict.recorder;
+  const unsignedInDoubt = unsigned && who && ((who.known && Boolean(who.signingSince)) || (!who.known && trust.signingLive));
+  return verdict.completeness === 'closed' && verdict.signatures?.state !== 'unchecked' && !receiptsUnchecked && !unsignedInDoubt ? 0 : 4;
+}
+
+/** Whose signatures count here: the keys this CLI carries, each for the recorder it belongs to. */
+const trust = trustedKeys();
+const signed = { keyOf: trust.keyOf, signingSince: trust.signingSince };
+
+/**
+ * The receipts kept on this machine against a trace as it is shown now. One
+ * that the trace contradicts — another record at its place, no entry there,
+ * another trace — breaks the verdict: that is what a receipt is for.
+ */
+function withReceipts(verdict, entries, traceId) {
+  const kept = readReceipts(traceId);
+  // Whose trace this says it is: for what a missing signature means.
+  const recorder = trust.recorder(entries[0]?.record);
+  const receipts = { ...checkReceipts(entries, kept.records, { keyOf: trust.keyOf }), unreadable: kept.unreadable, path: kept.path, traceId };
+  const contradicted = receipts.problems.find((one) => ['differs', 'missing', 'other_trace'].includes(one.problem));
+  if (verdict.integrity === 'intact' && contradicted) {
+    return { ...verdict, integrity: 'broken', firstBroken: { index: contradicted.sequence ?? 0, problem: 'receipt' }, receipts, recorder };
+  }
+  return { ...verdict, receipts, recorder };
+}
+
+/** Keeps the signed record an answer carries, and says where — or why not — without ever failing the command. */
+function receipt(traceId, record) {
+  if (!record || typeof record !== 'object' || typeof record.signature !== 'string') return;
+  // A receipt is worth keeping only if it is what it says: of this trace, and signed by its recorder.
+  // One that is not would be useless the day it is needed, or worse, would contradict the real trace.
+  if (record.session_id !== traceId) {
+    console.error(`warning: the answer carries a record of another trace (${plain(record.session_id)}): no receipt was kept.`);
+    return;
+  }
+  const key = trust.keyOf(record.signer_kid, record);
+  if (key && !verifySignature(record, key)) {
+    console.error('warning: the signature on the record just answered does not verify with its recorder\'s key: no receipt was kept. Check the trace: sellat trace show');
+    return;
+  }
+  const kept = keepReceipt(traceId, record);
+  // On stderr when the output is for a program, so --json and --id-only stay what they were.
+  const say = values.json || values['id-only'] ? console.error : console.log;
+  if (kept.kept) say(`receipt   kept in ${kept.path}${key ? '' : ' — not checked: signed with a key this CLI does not carry'}`);
+  else if (kept.error) console.error(`warning: the record is written, but its receipt could not be kept in ${plain(kept.path)}: ${plain(kept.error)}`);
+}
 
 /**
  * Every record of a trace from the API, checked here: each hashes to what the
@@ -335,10 +448,15 @@ const verdictCode = (verdict) => (verdict.integrity !== 'intact' ? 1 : verdict.c
  */
 async function fetchAndCheck(client, id) {
   const { view, rows } = await client.traceWithRecords(id);
-  let verdict = verifyRows(rows);
+  let verdict = verifyRows(rows, signed);
   if (verdict.integrity === 'intact' && (rows.length !== view.records || verdict.headSha256 !== view.head?.record_sha256)) {
     verdict = { ...verdict, integrity: 'broken', firstBroken: { index: Math.max(0, rows.length - 1), problem: 'head_mismatch' } };
   }
+  // The trace that was asked for, by the id that was asked: the server does not get to name another one.
+  if (verdict.integrity === 'intact' && (view.id !== id || rows[0]?.record?.session_id !== id)) {
+    verdict = { ...verdict, integrity: 'broken', firstBroken: { index: 0, problem: 'other_trace' } };
+  }
+  verdict = withReceipts(verdict, rows.map((row) => ({ record: row?.record })), id);
   return { view, rows, verdict };
 }
 
@@ -372,10 +490,9 @@ async function traceCommand([action, ...rest]) {
     });
     if (values['id-only']) console.log(view.id);
     else if (values.json) console.log(JSON.stringify(view, null, 2));
-    else {
-      printTrace(view);
-      console.log(`\nNext: export SELLAT_TRACE_ID=${view.id}`);
-    }
+    else printTrace(view);
+    receipt(view.id, view.record_list?.[0]?.record);
+    if (!values['id-only'] && !values.json) console.log(`\nNext: export SELLAT_TRACE_ID=${view.id}`);
   } else if (action === 'step') {
     const id = traceIdFrom(rest[0]);
     if (!values.type) fail('trace step needs --type: tool_call, tool_response, decision, delegation, escalation or error.');
@@ -420,6 +537,8 @@ async function traceCommand([action, ...rest]) {
       if (values.json) console.error(notice);
       else console.log(notice);
     }
+    // The key of this step, the caller's or one made here: named whenever the step must be sent again.
+    stepKey = values['idempotency-key'] ?? randomUUID();
     const result = await client.traceStep(id, {
       actionType: values.type,
       actionDetail: stepDetail(),
@@ -428,7 +547,7 @@ async function traceCommand([action, ...rest]) {
       modelId: values.model,
       inputHash: values['input-hash'],
       file,
-      idempotencyKey: values['idempotency-key'],
+      idempotencyKey: stepKey,
     });
 
     let stored = null;
@@ -442,7 +561,7 @@ async function traceCommand([action, ...rest]) {
         try {
           stored = await client.putOriginal(result.file.id, bytes, { contentType: file.mime_type });
         } catch (error) {
-          storeProblem = `the step is recorded, but the original was not kept: ${error.message} — retry this same command with the same --idempotency-key, or "sellat original put ${result.file.id} <the exact file>".`;
+          storeProblem = `the step is recorded, but the original was not kept: ${error.message} — retry this same command with --idempotency-key ${stepKey}, or "sellat original put ${result.file.id} <the exact file>".`;
         }
       }
     } else if (!values.file && values.hash && result.trace?.keeps_originals && !alreadyKept) {
@@ -459,6 +578,7 @@ async function traceCommand([action, ...rest]) {
       if (stored || alreadyKept) console.log(`original  in custody (${(stored ?? result.file).original?.size_bytes ?? file?.size ?? '?'} bytes)`);
       else if (values.file && !keep) console.log('original  stays on this machine: its bytes were not sent. Keep it exactly as it is.');
     }
+    receipt(id, result.record);
     const seal = result.file?.qualified;
     if (seal?.state === 'not_issued') {
       // The step and the file's proof exist; only the seal did not come out.
@@ -483,7 +603,9 @@ async function traceCommand([action, ...rest]) {
       }
       throw error;
     }
-    // The answer carries only the close record: the chain is read back and checked here.
+    // The answer carries only the close record: its receipt is kept, then the chain is read back and checked here.
+    const last = closed.record_list?.at(-1)?.record;
+    if (last?.action_detail?.event === 'session_end') receipt(closed.id ?? id, last);
     const { view, verdict } = await fetchAndCheck(client, id);
     if (values.json) console.log(JSON.stringify({ ...closed, checked_here: verdict }, null, 2));
     else {
@@ -587,15 +709,30 @@ async function traceCommand([action, ...rest]) {
       // Read, but not a trace: that is a failed check, not a usage error.
       fail(`${path} is not a trace: ${error.message}`);
     }
-    const verdict = verifyEntries(entries);
+    // The receipts of the trace the file says it is, when this machine has them. A file that names
+    // another trace finds none, and the verdict says which trace it looked under.
+    const verdict = withReceipts(verifyEntries(entries, signed), entries, entries[0]?.record?.session_id);
     if (values.json) console.log(JSON.stringify(verdict, null, 2));
     else {
       printVerdict(verdict, 'checked  ');
-      console.log('          (the chain only. For the date: npx sellat-verify trace <trace.json> --fetch)');
+      console.log('          (the chain and its signatures. For the date: npx sellat-verify trace <trace.json> --fetch)');
     }
     process.exit(verdictCode(verdict));
+  } else if (action === 'receipts') {
+    const id = traceIdFrom(rest[0]);
+    const path = receiptsPath(id);
+    const kept = readReceipts(id);
+    if (values.json) console.log(JSON.stringify({ trace_id: id, path, receipts: kept.records.length, unreadable_lines: kept.unreadable }, null, 2));
+    else if (!path) console.log('receipts  none are kept: SELLAT_RECEIPTS is off, there is no home directory to keep them in, or that is not a trace id.');
+    else {
+      console.log(`receipts  ${kept.records.length} kept for this trace`);
+      console.log(`file      ${path}`);
+      if (kept.unreadable) console.log(`warning   ${kept.unreadable} line(s) of that file cannot be read: those receipts are lost.`);
+      if (kept.records.length) console.log('          Each is a record signed by its recorder. Hand them over with: npx sellat-verify trace <trace.json> --fetch --receipts=<this file>');
+      else console.log('          None yet: a receipt is kept when this machine starts, steps or ends a signed trace.');
+    }
   } else {
-    fail('trace needs: start | step | end | show | hide | verify. See: sellat --help');
+    fail('trace needs: start | step | end | show | hide | verify | receipts. See: sellat --help');
   }
 }
 
@@ -767,7 +904,7 @@ try {
     fail(`could not reach the Sellat API: ${error.cause?.code ?? error.cause?.message ?? error.message}`);
   }
   if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
-    fail('the Sellat API did not answer in time. Retry; a step sent with --idempotency-key is never written twice.');
+    fail(`the Sellat API did not answer in time. Retry${stepKey ? ` this same command with --idempotency-key ${stepKey}` : ''}; a step sent again with its key is never written twice.`);
   }
   // A file named on the command line that cannot be read: one line, a usage error (third review).
   if (error?.code === 'ENOENT' || error?.code === 'EACCES' || error?.code === 'EISDIR') {

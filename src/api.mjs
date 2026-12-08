@@ -24,10 +24,19 @@
  *   GET    /api/v2/traces/:id?from&limit        the trace, its verdict, its records by page
  *   POST   /api/v2/traces/:id/hidden            which steps its link hides
  *
+ * Every record of a trace is signed by Sellat when it arrives. When no
+ * signature can be had the API answers 503 `signing_unavailable`, having
+ * written nothing, and asks for the same request again: the three trace
+ * writes below do that by themselves, a few times, and a step always carries
+ * an `Idempotency-Key` (its own, when the caller gave none) so a request sent
+ * again is never a second record.
+ *
  * Proofs are batched in a Merkle tree and anchored on Polygon within
  * minutes; every batch root is also attested on Bitcoin through
  * OpenTimestamps. Full reference: docs/api.md in the sellat-app repository.
  */
+
+import { randomUUID } from 'node:crypto';
 
 export class SellatApiError extends Error {
   constructor(message, { status, code, retryAfterSeconds, details } = {}) {
@@ -40,10 +49,17 @@ export class SellatApiError extends Error {
   }
 }
 
+/** How many times in all a trace write is sent while Sellat cannot sign. */
+export const SIGNING_ATTEMPTS = 4;
+
 export function createClient({
   token,
   baseUrl = 'https://sellat.app',
   fetchImpl = fetch,
+  /** Called before each wait for the signer: `{ attempt, attempts, waitSeconds }`. */
+  onSigningRetry,
+  /** Tests only. */
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 } = {}) {
   if (!token) {
     throw new SellatApiError(
@@ -134,6 +150,24 @@ export function createClient({
   }
 
   const proofPath = (id) => `/api/v2/proofs/${encodeURIComponent(id)}`;
+  /**
+   * Sends a trace write again while the API says it could not sign. Safe: a
+   * `signing_unavailable` answer wrote nothing, and a step carries its key.
+   */
+  async function whileSigning(send) {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await send();
+      } catch (error) {
+        if (!(error instanceof SellatApiError) || error.code !== 'signing_unavailable' || attempt >= SIGNING_ATTEMPTS) throw error;
+        const asked = Number(error.details?.retry_after_seconds);
+        const waitSeconds = Math.min(Math.max(Number.isFinite(asked) ? asked : 5, 1), 15);
+        onSigningRetry?.({ attempt, attempts: SIGNING_ATTEMPTS, waitSeconds });
+        await sleep(waitSeconds * 1000);
+      }
+    }
+  }
+
   const tracePath = (id) => `/api/v2/traces/${encodeURIComponent(id)}`;
   const groupPath = (id) => `/api/v2/groups/${encodeURIComponent(id)}`;
 
@@ -253,15 +287,18 @@ export function createClient({
      * (`putOriginal`). Free.
      */
     openTrace({ name, agentVersion, agentId, principal, keepOriginals }) {
-      return request('POST', '/api/v2/traces', {
-        body: {
-          name,
-          agent_version: agentVersion,
-          ...(keepOriginals ? { keep_originals: true } : {}),
-          ...(agentId !== undefined ? { agent_id: agentId } : {}),
-          ...(principal !== undefined ? { principal } : {}),
-        },
-      });
+      // Nothing was opened when the signer could not be had, so the name is still free.
+      return whileSigning(() =>
+        request('POST', '/api/v2/traces', {
+          body: {
+            name,
+            agent_version: agentVersion,
+            ...(keepOriginals ? { keep_originals: true } : {}),
+            ...(agentId !== undefined ? { agent_id: agentId } : {}),
+            ...(principal !== undefined ? { principal } : {}),
+          },
+        }),
+      );
     },
 
     /**
@@ -272,18 +309,22 @@ export function createClient({
      * never its bytes.
      */
     traceStep(id, { actionType, actionDetail, outcome, recordPhase, inputHash, modelId, file, idempotencyKey }) {
-      return request('POST', `${tracePath(id)}/steps`, {
-        body: {
-          action_type: actionType,
-          action_detail: actionDetail,
-          ...(outcome !== undefined ? { outcome } : {}),
-          ...(recordPhase !== undefined ? { record_phase: recordPhase } : {}),
-          ...(inputHash !== undefined ? { input_hash: inputHash } : {}),
-          ...(modelId !== undefined ? { model_id: modelId } : {}),
-          ...(file !== undefined ? { file } : {}),
-        },
-        headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
-      });
+      // One key for every sending of this step: the caller's, or one made here.
+      const key = idempotencyKey || randomUUID();
+      return whileSigning(() =>
+        request('POST', `${tracePath(id)}/steps`, {
+          body: {
+            action_type: actionType,
+            action_detail: actionDetail,
+            ...(outcome !== undefined ? { outcome } : {}),
+            ...(recordPhase !== undefined ? { record_phase: recordPhase } : {}),
+            ...(inputHash !== undefined ? { input_hash: inputHash } : {}),
+            ...(modelId !== undefined ? { model_id: modelId } : {}),
+            ...(file !== undefined ? { file } : {}),
+          },
+          headers: { 'Idempotency-Key': key },
+        }),
+      );
     },
 
     /**
@@ -293,7 +334,7 @@ export function createClient({
      * account (402 when there is none); asking again returns the same seal.
      */
     closeTrace(id, { qualified } = {}) {
-      return request('POST', `${tracePath(id)}/close`, qualified ? { body: { qualified: true } } : {});
+      return whileSigning(() => request('POST', `${tracePath(id)}/close`, qualified ? { body: { qualified: true } } : {}));
     },
 
     /**
