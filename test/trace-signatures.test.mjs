@@ -338,5 +338,5 @@ test('a key document: never for a recorder this verifier knows, never a private 
 test('src/trace-keys.mjs is the same file in sellat-cli and sellat-verify', () => {
   // The keys a verifier trusts: change them in both, then update this hash in both.
   const source = readFileSync(new URL('../src/trace-keys.mjs', import.meta.url));
-  assert.equal(createHash('sha256').update(source).digest('hex'), '5cc7e6178df3740c9b4cc11e5e2e3873e04d19c1ffb0e1b517007774474ba964');
+  assert.equal(createHash('sha256').update(source).digest('hex'), '81e94b60ffaf1ff57c9e27bc865a6f887df1977fc9c6f29d393e94822ab9df71');
 });
