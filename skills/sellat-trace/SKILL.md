@@ -231,11 +231,13 @@ says «not anchored yet»; run it again.
    closed but its qualified seal was not issued: tell the user.
 
 Be accurate: the trace shows what you **recorded**, in that order, and when
-each record existed at the latest — each is anchored within minutes, so a
-version rewritten later would carry later dates. Records are not signed: do
-not say that nobody can change them, say that a change would show in the
-dates. It does not show that what you recorded is true, or that you
-recorded everything you did. The records follow the IETF draft «Agent
+each record existed at the latest. Each record is signed by Sellat when it
+arrives and anchored within minutes: nobody can change one without Sellat's
+key, and a version written again later — even by Sellat — would carry later
+dates and would not match the receipts kept. So do not say that a record
+cannot be changed: say that a change would show — in its signature, in the
+receipts or in the dates. It does not show that what you recorded is true,
+or that you recorded everything you did. The records follow the IETF draft «Agent
 Audit Trail»; never call the trace «compliant» or «certified» to it.
 
 ### Receipts, and a step that is refused
