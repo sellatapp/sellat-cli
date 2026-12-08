@@ -189,7 +189,7 @@ test('the client opens, steps with only the hash of a file, closes and reads by 
   assert.deepEqual(read.map((row) => row.sequence), [0, 1]);
 });
 
-test('trace verify needs no account, and its exit code says closed (0), open (4) or broken (1)', () => {
+test('trace verify needs no account, and its exit code says intact (4 here: an unsigned chain of an unknown recorder), open (4) or broken (1)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'sellat-trace-'));
   const env = { ...process.env };
   delete env.SELLAT_API_TOKEN;
@@ -198,15 +198,19 @@ test('trace verify needs no account, and its exit code says closed (0), open (4)
     writeFileSync(file, content);
     return spawnSync(process.execPath, [bin, 'trace', 'verify', file], { env, encoding: 'utf8' });
   };
+  // The fixture is an unsigned chain whose recorder is not Sellat. Since Sellat signs its records
+  // (2026-12-08), that is intact but not a full answer: anyone can write one. A signed trace of a
+  // recorder this CLI carries is 0 (`trace-receipts.test.mjs`).
   const closed = run('closed.jsonl', FIXTURE);
-  assert.equal(closed.status, 0);
+  assert.equal(closed.status, 4);
   assert.match(closed.stdout, /chain intact · closed \(5 records\)/);
+  assert.match(closed.stdout, /not signed, and its recorder \(«https:\/\/sellat\.test»\) is not one this CLI knows/);
   assert.equal(run('open.jsonl', records().slice(0, 3).map(jcs).join('\n') + '\n').status, 4);
   const broken = run('broken.jsonl', FIXTURE.replace('"outcome":"success"', '"outcome":"failure"'));
   assert.equal(broken.status, 1);
   assert.match(broken.stdout, /BROKEN at record/);
   const exported = run('trace.json', toExport({ id: 'tr', name: 'Job', state: 'closed' }, rows()));
-  assert.equal(exported.status, 0);
+  assert.equal(exported.status, 4);
 });
 
 test('--help prints the trace commands', () => {
