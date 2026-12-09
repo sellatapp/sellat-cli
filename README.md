@@ -225,6 +225,39 @@ $ npx sellat-verify trace report-q3.json --fetch   # the chain, the signatures a
 - `--file` hashes the file here and creates its own proof; its bytes are not
   sent (its hash, name, size and type are), and the hash goes into the
   record as `output_hash`.
+- **Evidence: the bytes behind every hash, kept here.** A hash proves nothing
+  unless someone can still show the bytes it was computed from. `--evidence
+  <field>=<path>` hashes a file here, puts the hash in the step (a detail key
+  such as `response_hash`, or the record's `input_hash` / `output_hash`) and
+  keeps a copy in `~/.sellat/evidence/<trace-id>/` (`files/<sha256>` plus an
+  `index.json` of which step and field each one backs); `-` reads standard
+  input. Every `--file` is kept the same way. Nothing is sent: the step
+  carries only the hash. `SELLAT_EVIDENCE_DIR` moves the folder,
+  `SELLAT_EVIDENCE=off` or `--no-evidence` keeps nothing.
+
+  ```console
+  $ sellat trace step --type tool_response --detail tool_name=open_page \
+      --detail parent_call_id=<record_id> --evidence response_hash=./sources/page-1.txt
+  evidence  1 file(s) kept here, not sent: ~/.sellat/evidence/<trace-id>
+  $ sellat trace evidence                        # every kept file, checked against its step
+  $ sellat trace evidence --step 3 --out page.txt   # the exact file of one step, given back
+  $ sellat trace pack --out report-q3.zip        # trace.json + kept files + receipts + LEEME
+  $ npx sellat-verify trace report-q3.zip --fetch   # anyone, without Sellat
+  ```
+
+  `trace evidence` says which of the trace's content hashes have their file
+  and which do not; `--out` gives back only a file its step records, and
+  never over an existing file. `trace pack` writes the steps hidden on the
+  link as the link does and leaves their files out (`--with-hidden` keeps
+  them, for you only), leaves local file names out, and makes no pack when a
+  kept file contradicts its step; **a pack carries the files themselves**, so
+  share it only with who may read them. Send it as it was made: most tools
+  that re-zip it add fields a pack does not accept. `trace verify <pack.zip>` (or `trace verify trace.json --dir
+  <folder>`) checks every file against its step: one that is not the file its
+  step recorded fails the check (exit 1). In a sandbox that does not last,
+  make the pack before the session ends. The evidence shows which exact bytes
+  each hash is of; not that a tool really answered them, nor that the
+  agent's conclusions are right.
 - **Keep the exact original.** A proof covers the bytes that were hashed; a
   log that keeps growing or a document edited later is no longer them.
   `trace start --store` keeps every step's original in Sellat's custody

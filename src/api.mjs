@@ -306,9 +306,10 @@ export function createClient({
      * delegation, escalation or error, each with the `actionDetail` keys the
      * draft requires. `file` ({ hash, name?, size?, mime_type?, qualified? })
      * creates the file's own proof first; its hash, name, size and type are sent,
-     * never its bytes.
+     * never its bytes. `outputHash` without a file: the hash of what the step
+     * produced (the server fills it from `file` when there is one).
      */
-    traceStep(id, { actionType, actionDetail, outcome, recordPhase, inputHash, modelId, file, idempotencyKey }) {
+    traceStep(id, { actionType, actionDetail, outcome, recordPhase, inputHash, outputHash, modelId, file, idempotencyKey }) {
       // One key for every sending of this step: the caller's, or one made here.
       const key = idempotencyKey || randomUUID();
       return whileSigning(() =>
@@ -319,6 +320,7 @@ export function createClient({
             ...(outcome !== undefined ? { outcome } : {}),
             ...(recordPhase !== undefined ? { record_phase: recordPhase } : {}),
             ...(inputHash !== undefined ? { input_hash: inputHash } : {}),
+            ...(outputHash !== undefined ? { output_hash: outputHash } : {}),
             ...(modelId !== undefined ? { model_id: modelId } : {}),
             ...(file !== undefined ? { file } : {}),
           },

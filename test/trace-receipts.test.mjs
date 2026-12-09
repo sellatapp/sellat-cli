@@ -18,7 +18,8 @@ import { join } from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
 import { createClient, SellatApiError, SIGNING_ATTEMPTS } from '../src/api.mjs';
 import { keepReceipt, readReceipts, receiptsDir, receiptsPath } from '../src/receipts.mjs';
-import { jcs, recordHash } from '../src/trace.mjs';
+import { packEvidence } from '../src/evidence.mjs';
+import { jcs, recordHash, toExport } from '../src/trace.mjs';
 
 const bin = new URL('../bin/sellat.mjs', import.meta.url).pathname;
 const STAGING = JSON.parse(readFileSync(new URL('./fixtures/signed-staging-2026-12-04.json', import.meta.url), 'utf8'));
@@ -200,7 +201,7 @@ beforeEach(() => {
 function run(args, env = {}) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [bin, ...args], {
-      env: { ...process.env, SELLAT_API_URL: base, SELLAT_API_TOKEN: 'sellat_test', SELLAT_TRACE_ID: TRACE, SELLAT_RECEIPTS_DIR: receipts, ...env },
+      env: { ...process.env, SELLAT_API_URL: base, SELLAT_API_TOKEN: 'sellat_test', SELLAT_TRACE_ID: TRACE, SELLAT_RECEIPTS_DIR: receipts, SELLAT_EVIDENCE_DIR: join(receipts, 'evidence'), ...env },
     });
     let stdout = '';
     let stderr = '';
@@ -293,6 +294,23 @@ test('trace verify reads a saved file against the receipts of that trace, and it
   const broken = await run(['trace', 'verify', saved]);
   assert.equal(broken.status, 1);
   assert.match(broken.stdout, /BROKEN at record 6: signature/);
+});
+
+test('trace verify <pack> checks the receipts the pack carries, not only those kept here', async () => {
+  const packOf = (records, receipts) => {
+    const rows = records.map((record, sequence) => ({ sequence, record, record_sha256: recordHash(record), proof_id: null }));
+    const traceJson = toExport({ id: TRACE, name: 'Job', state: records.length === RECORDS.length ? 'closed' : 'open' }, rows);
+    const file = join(scratch(), 'pack.zip');
+    writeFileSync(file, packEvidence({ traceJson, index: { format: 'sellat-trace-evidence/1', trace_id: TRACE, items: [] }, read: () => null, receipts: receipts.map(jcs).join('\n') + '\n' }));
+    return file;
+  };
+  // Nothing kept on this machine: the pack's receipt is what the cut trace is checked against.
+  const cut = await run(['trace', 'verify', packOf(RECORDS.slice(0, 3), [RECORDS[5]])]);
+  assert.equal(cut.status, 1, cut.stdout);
+  assert.match(cut.stdout, /BROKEN at record 5: receipt/);
+  const whole = await run(['trace', 'verify', packOf(RECORDS, [RECORDS[5]])]);
+  assert.equal(whole.status, 0, whole.stdout);
+  assert.match(whole.stdout, /receipts  1 of 1/);
 });
 
 test('while Sellat cannot sign, the command waits and sends the same step again; the wait is said on stderr', async () => {

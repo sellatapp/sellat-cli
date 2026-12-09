@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { basename } from 'node:path';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createClient, isAnchored, isFailed, SellatApiError } from '../src/api.mjs';
-import { checkReceipts, readTraceFile, toExport, toJsonl, verifyEntries, verifyRows, verifySignature } from '../src/trace.mjs';
+import { checkReceipts, fromJsonl, jcs, readTraceFile, toExport, toJsonl, verifyEntries, verifyRows, verifySignature } from '../src/trace.mjs';
 import { trustedKeys } from '../src/trace-keys.mjs';
 import { keepReceipt, readReceipts, receiptsPath } from '../src/receipts.mjs';
 import { fileSize, mimeTypeFor, nameFromFilename, sha256File } from '../src/hash.mjs';
+import { checkEvidence, evidenceDir, keepEvidence, looksLikeZip, openPack, packEvidence, readIndex, readKept, unlistedFiles } from '../src/evidence.mjs';
 
 const HELP = `sellat — proof of existence from your terminal (https://sellat.app)
 
@@ -30,11 +31,22 @@ Usage:
   sellat trace step [<trace-id>] --type <action_type> [--detail key=value]... [--detail-json <json>]
                     [--file <path> | --hash <sha256>] [--name <name>] [--outcome <o>] [--phase <p>]
                     [--model <id>] [--input-hash <sha256>] [--idempotency-key <k>] [--qualified] [--store | --no-store]
+                    [--evidence <field>=<path>]... [--no-evidence]
+                                          --evidence hashes that file here, records its hash in <field>
+                                          (a detail key such as response_hash, or input_hash / output_hash)
+                                          and keeps a copy on this machine; --file is kept the same way
+  sellat trace evidence [<trace-id>] [--step <n> [--field <f>] --out <path>] [--dir <folder>]
+                                          the files kept for a trace, each checked against its step;
+                                          --step --out gives back the exact file of one step
+  sellat trace pack [<trace-id>] [--out <file.zip>] [--with-hidden]
+                                          one ZIP: trace.json + every kept file + receipts, checkable
+                                          without Sellat (sellat-verify trace <file.zip> --fetch)
   sellat trace end [<trace-id>] [--qualified]   the close record; --qualified seals it (one seal, the whole trace)
   sellat trace show [<trace-id>] [--out <trace.json>] [--with-hidden]   records, checked on this machine; --out saves them
                                           with their proof ids, hidden steps as on the link (--with-hidden: in full, for you only)
   sellat trace hide <n> [<n>...] | --none [<trace-id>]   which steps the link hides (the whole set, replaced; says what shows again)
-  sellat trace verify <file>              check an exported trace offline (.jsonl, or a link's trace.json)
+  sellat trace verify <file> [--dir <folder>]   check an exported trace offline (.jsonl, a link's trace.json,
+                                          or a pack .zip); with a pack or --dir, its evidence too
                                           exit 0 closed and intact · 4 intact but open, or not fully checked (a
                                           signature or receipt this CLI cannot check, an unsigned trace whose
                                           recorder signs or is unknown) · 1 broken · 2 file not found
@@ -86,6 +98,19 @@ document is edited again. A proof only covers the exact bytes that were
 hashed, so keep those bytes: "--store" puts the original in Sellat's custody
 (on "trace start", for every step), or keep a frozen copy yourself and never
 touch it. Without the exact original, a proof of a file shows nothing.
+
+A hash backs nothing unless someone still has the bytes it was computed from.
+So the CLI keeps them, on this machine, as it hashes them: every "--file" and
+every "--evidence <field>=<path>" (a page the agent read, an answer it
+wrote, its reasoning: anything whose hash goes in the step) is copied to
+~/.sellat/evidence/<trace-id>/ (SELLAT_EVIDENCE_DIR moves it,
+SELLAT_EVIDENCE=off or --no-evidence keeps nothing). Nothing is sent: the
+step still carries only the hash. "trace evidence" lists them and checks
+each against its step, or gives back one step's exact file; "trace pack"
+makes one ZIP that anyone checks without Sellat. The evidence shows which
+exact bytes a hash is of; not that a tool really answered them, nor that
+the agent's conclusions are right. On a machine that does not last (a cloud
+sandbox), hand the ZIP over before the session ends.
 
 A trace's link ("sellat link <name>") shows every record: the type of each
 step, its details (an error message, a tool's name), the agent's and the
@@ -161,6 +186,11 @@ const { values, positionals } = parseOptions({
     model: { type: 'string' },
     'input-hash': { type: 'string' },
     'idempotency-key': { type: 'string' },
+    evidence: { type: 'string', multiple: true },
+    'no-evidence': { type: 'boolean' },
+    dir: { type: 'string' },
+    step: { type: 'string' },
+    field: { type: 'string' },
   },
   allowPositionals: true,
 });
@@ -304,6 +334,51 @@ let stepKey = null;
 
 /** A file kept in custody is read whole, once: no custody plan holds more than this. */
 const CUSTODY_READ_MAX = 256 * 1024 * 1024;
+/** A file kept as evidence on this machine is read whole, once, too: larger ones are hashed, not kept. */
+const EVIDENCE_READ_MAX = 256 * 1024 * 1024;
+/** A detail key an --evidence may fill. */
+const DETAIL_KEY = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+
+/**
+ * The files of --evidence <field>=<path>: each read once and hashed here, its
+ * hash put in the step (a detail key, or the record's input_hash / output_hash),
+ * its bytes held to be kept once the step is recorded. "-" reads standard input.
+ */
+function stepEvidence(detail, inputHash, hasFile) {
+  const items = [];
+  let outputHash;
+  for (const entry of values.evidence ?? []) {
+    const eq = entry.indexOf('=');
+    if (eq < 1 || eq === entry.length - 1) fail(`--evidence expects <field>=<path>, got "${entry}"`);
+    const key = entry.slice(0, eq);
+    const path = entry.slice(eq + 1);
+    if (key !== 'input_hash' && key !== 'output_hash' && !DETAIL_KEY.test(key)) fail(`--evidence: "${key}" is not a detail key (letters, digits, _ . -; up to 64).`);
+    let bytes;
+    try {
+      if (path !== '-' && statSync(path).size > EVIDENCE_READ_MAX) fail(`${path} is larger than 256 MB: send its hash with --detail and keep a frozen copy yourself.`);
+      bytes = readFileSync(path === '-' ? 0 : path);
+    } catch (error) {
+      fail(`could not read ${path} for --evidence: ${error.code ?? error.message}`);
+    }
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    let field;
+    if (key === 'input_hash') {
+      if (inputHash !== undefined && inputHash.toLowerCase() !== hash) fail(`--input-hash and --evidence input_hash=${path} disagree: the file's SHA-256 is ${hash}.`);
+      inputHash = hash;
+      field = 'input_hash';
+    } else if (key === 'output_hash') {
+      if (hasFile || outputHash !== undefined) fail('the step has one output hash: --evidence output_hash=… goes without --file, --hash or another output_hash.');
+      outputHash = hash;
+      field = 'output_hash';
+    } else {
+      if (Object.hasOwn(detail, key) && String(detail[key]).toLowerCase() !== hash) fail(`--detail ${key} and --evidence ${key}=${path} disagree: the file's SHA-256 is ${hash}.`);
+      detail[key] = hash;
+      field = `action_detail.${key}`;
+    }
+    items.push({ field, bytes, name: path === '-' ? null : basename(path) });
+  }
+  return { items, inputHash, outputHash };
+}
 
 function traceIdFrom(ref) {
   const id = ref ?? process.env.SELLAT_TRACE_ID;
@@ -408,8 +483,21 @@ const signed = { keyOf: trust.keyOf, signingSince: trust.signingSince };
  * that the trace contradicts — another record at its place, no entry there,
  * another trace — breaks the verdict: that is what a receipt is for.
  */
-function withReceipts(verdict, entries, traceId) {
-  const kept = readReceipts(traceId);
+function withReceipts(verdict, entries, traceId, carried = []) {
+  const local = readReceipts(traceId);
+  // The receipts kept on this machine, and those a pack carries: each must match the trace.
+  // One receipt held twice (here and in the pack) counts once.
+  const unique = new Map();
+  for (const record of [...local.records, ...carried]) {
+    let key;
+    try {
+      key = jcs(record);
+    } catch {
+      key = Symbol('unreadable');
+    }
+    unique.set(key, record);
+  }
+  const kept = { ...local, records: [...unique.values()] };
   // Whose trace this says it is: for what a missing signature means.
   const recorder = trust.recorder(entries[0]?.record);
   const receipts = { ...checkReceipts(entries, kept.records, { keyOf: trust.keyOf }), unreadable: kept.unreadable, path: kept.path, traceId };
@@ -458,6 +546,40 @@ async function fetchAndCheck(client, id) {
   }
   verdict = withReceipts(verdict, rows.map((row) => ({ record: row?.record })), id);
   return { view, rows, verdict };
+}
+
+/** What a field is called on screen: the detail key, or the record's own field. */
+const fieldName = (field) => String(field).replace(/^action_detail\./, '');
+
+/** The evidence of a trace against its steps, as `checkEvidence` reads it. */
+function printEvidence(report, where, only = null) {
+  const items = only ?? report.items;
+  // A long list is cut, not flooded: --json gives every item.
+  for (const item of items.slice(0, 200)) {
+    const state = item.step === 'other-trace' ? 'kept for another trace: not compared' : item.step === 'repeated' ? 'a second file for one step and field: not compared' : item.file !== 'ok' ? `file ${item.file}` : item.step === 'matches' ? 'matches its step' : item.step === 'hidden' ? 'step hidden on this copy: not compared' : `step ${item.step}`;
+    console.log(`#${plain(item.sequence).padEnd(4)} ${plain(fieldName(item.field)).padEnd(18)} ${plain(short(item.sha256))}  ${plain(item.size ?? '?')} B  ${plain(item.name ?? '')}  · ${state}`);
+  }
+  if (items.length > 200) console.log(`… and ${items.length - 200} more: --json lists every one`);
+  if (only) return;
+  const total = report.matched + report.uncovered.length;
+  console.log('');
+  console.log(`evidence  ${report.items.length} file(s)${where ? ` in ${plain(where)}` : ''}: ${report.foreign ? 'they were kept for ANOTHER trace: none is compared' : report.ok ? 'every one is the file its step recorded' : 'NOT all of them match: see above'}`);
+  console.log(`backed    ${report.matched} of the ${total} content hash(es) in the trace have their exact file`);
+  if (report.uncovered.length) {
+    const list = report.uncovered.slice(0, 8).map((one) => `#${one.sequence} ${fieldName(one.field)}`).join(', ');
+    console.log(`without   ${plain(list)}${report.uncovered.length > 8 ? `, and ${report.uncovered.length - 8} more` : ''}: the step says the hash, nobody can show the bytes`);
+  }
+  console.log('          (the files show which exact bytes each hash is of; not that a tool answered them, nor that the agent was right)');
+}
+
+/** Hidden on the link: the positions to withhold from a copy that is passed on, or a stop. */
+function withheldFrom(view) {
+  const hiddenList = view.hidden;
+  const hiddenKnown = Array.isArray(hiddenList) && hiddenList.every((value) => Number.isSafeInteger(value) && value >= 0);
+  if (!hiddenKnown && !values['with-hidden']) {
+    fail('the server did not say which steps its link hides, so nothing was saved: add --with-hidden for a full copy you keep to yourself.');
+  }
+  return { hidden: new Set(hiddenKnown ? hiddenList : []), withhold: values['with-hidden'] ? new Set() : new Set(hiddenKnown ? hiddenList : []) };
 }
 
 function printTrace(view) {
@@ -513,19 +635,31 @@ async function traceCommand([action, ...rest]) {
       }
     }
 
+    // The evidence kept on this machine: what --evidence names, and the file of --file.
+    const keepsEvidence = values['no-evidence'] !== true && evidenceDir(id) !== null;
+    const detail = stepDetail();
+    const asked = stepEvidence(detail, values['input-hash'], Boolean(values.file || values.hash));
+    const evidence = asked.items;
+    let evidenceNote = null;
+
     let file;
     let bytes = null;
     if (values.file) {
       let hash;
-      if (keep) {
+      const size = fileSize(values.file);
+      if (keep || (keepsEvidence && size <= EVIDENCE_READ_MAX)) {
         // Read once: the bytes that are hashed are the bytes that are kept, even if the file changes meanwhile.
-        if (fileSize(values.file) > CUSTODY_READ_MAX) fail(`${values.file} is too large to keep in custody. Use --no-store and keep a frozen copy yourself.`);
+        if (keep && size > CUSTODY_READ_MAX) fail(`${values.file} is too large to keep in custody. Use --no-store and keep a frozen copy yourself.`);
         bytes = readFileSync(values.file);
         hash = createHash('sha256').update(bytes).digest('hex');
       } else {
         hash = await sha256File(values.file);
       }
-      file = { hash, name: values.name ?? nameFromFilename(basename(values.file)), size: bytes ? bytes.length : fileSize(values.file), mime_type: mimeTypeFor(values.file) };
+      file = { hash, name: values.name ?? nameFromFilename(basename(values.file)), size: bytes ? bytes.length : size, mime_type: mimeTypeFor(values.file) };
+      if (keepsEvidence) {
+        if (bytes) evidence.push({ field: 'output_hash', bytes, name: basename(values.file) });
+        else evidenceNote = `${values.file} is larger than 256 MB: it was hashed, not kept as evidence. Keep a frozen copy yourself.`;
+      }
       if (!values.json) console.log(`sha256    ${hash}  (computed locally)`);
     } else if (values.hash) {
       file = { hash: values.hash.toLowerCase(), ...(values.name ? { name: values.name } : {}) };
@@ -541,11 +675,12 @@ async function traceCommand([action, ...rest]) {
     stepKey = values['idempotency-key'] ?? randomUUID();
     const result = await client.traceStep(id, {
       actionType: values.type,
-      actionDetail: stepDetail(),
+      actionDetail: detail,
       outcome: values.outcome,
       recordPhase: values.phase,
       modelId: values.model,
-      inputHash: values['input-hash'],
+      inputHash: asked.inputHash,
+      outputHash: asked.outputHash,
       file,
       idempotencyKey: stepKey,
     });
@@ -567,8 +702,16 @@ async function traceCommand([action, ...rest]) {
     } else if (!values.file && values.hash && result.trace?.keeps_originals && !alreadyKept) {
       storeProblem = `this trace keeps originals, but --hash sent no file: upload it with "sellat original put ${result.file?.id ?? '<file id>'} <file>".`;
     }
+    // The bytes behind the step's hashes, kept here now that the step is recorded at its place.
+    let kept = null;
+    if (keepsEvidence && evidence.length) {
+      kept = Number.isSafeInteger(result.sequence)
+        ? keepEvidence(id, result.sequence, evidence)
+        : { dir: evidenceDir(id), kept: 0, problem: 'the server did not say at which place the step was recorded: its evidence was not kept.' };
+      if (kept.problem) evidenceNote = kept.problem;
+    }
     if (values.json) {
-      console.log(JSON.stringify({ ...result, original: stored?.original ?? result.file?.original ?? null, original_error: storeProblem }, null, 2));
+      console.log(JSON.stringify({ ...result, original: stored?.original ?? result.file?.original ?? null, original_error: storeProblem, evidence: kept ? { dir: kept.dir, kept: kept.kept, error: kept.problem } : null }, null, 2));
     } else {
       const record = result.record ?? {};
       console.log(`record    #${plain(result.sequence)} ${plain(record.action_type)} · ${plain(record.outcome)}${result.replayed ? ' (already recorded)' : ''}`);
@@ -577,6 +720,12 @@ async function traceCommand([action, ...rest]) {
       if (result.file) console.log(`file      ${plain(result.file.id)}  ${plain(result.file.name)}`);
       if (stored || alreadyKept) console.log(`original  in custody (${(stored ?? result.file).original?.size_bytes ?? file?.size ?? '?'} bytes)`);
       else if (values.file && !keep) console.log('original  stays on this machine: its bytes were not sent. Keep it exactly as it is.');
+      if (kept?.kept) console.log(`evidence  ${kept.kept} file(s) kept here, not sent: ${plain(kept.dir)}`);
+    }
+    if (evidenceNote) {
+      console.error(`warning: ${plain(evidenceNote)}`);
+      // Exit 3 only when evidence was asked for; a plain --file keeps its copy as a courtesy.
+      if (values.evidence?.length) process.exitCode = 3;
     }
     receipt(id, result.record);
     const seal = result.file?.qualified;
@@ -692,15 +841,132 @@ async function traceCommand([action, ...rest]) {
       } else console.log('hidden    none: the link shows every record.');
       if (shownAgain.length) console.log(`shown     records ${shownAgain.join(', ')} show again in full on the link: the list replaces the previous one.`);
     }
+  } else if (action === 'evidence') {
+    const id = traceIdFrom(rest[0]);
+    const dir = values.dir ?? evidenceDir(id);
+    if (!dir) fail('no evidence is kept here: SELLAT_EVIDENCE is off, there is no home directory, or that is not a trace id. --dir <folder> reads a folder.');
+    const index = readIndex(dir, id);
+    if (!index) fail(`${dir}/index.json cannot be read.`);
+    if (values.step !== undefined && !/^\d{1,9}$/.test(values.step)) fail('--step takes a record position, as "trace show" numbers them.');
+    if (!index.items.length) {
+      if (values.json) console.log(JSON.stringify({ trace_id: id, dir, items: [] }, null, 2));
+      else console.log(`evidence  none kept for this trace in ${plain(dir)}: steps keep it with --file or --evidence <field>=<path>.`);
+      process.exit(values.step !== undefined ? 1 : 0);
+    }
+    const { rows, verdict } = await fetchAndCheck(client, id);
+    const read = (hash) => readKept(dir, hash);
+    const report = checkEvidence(index, rows.map((row) => ({ record: row?.record })), read);
+    let code = verdict.integrity !== 'intact' || !report.ok ? 1 : 0;
+    if (values.step !== undefined) {
+      const sequence = Number(values.step);
+      const wanted = values.field ? [values.field, `action_detail.${values.field}`] : null;
+      const items = report.items.filter((item) => item.sequence === sequence && (!wanted || wanted.includes(item.field)));
+      if (!items.length) fail(`no evidence is kept for step ${sequence}${values.field ? ` in ${values.field}` : ''}.`);
+      if (values.out) {
+        if (items.length > 1) fail(`step ${sequence} has ${items.length} files: choose one with --field (${items.map((item) => fieldName(item.field)).join(', ')}).`);
+        const [item] = items;
+        if (item.file !== 'ok') fail(`the file kept for step ${sequence} is ${item.file}: it cannot be given back as the step's evidence.`);
+        if (verdict.integrity !== 'intact') fail('the chain does not hold: nothing was written.');
+        if (item.step !== 'matches') fail(`step ${sequence} does not carry this file's hash (${item.step}): nothing was written.`);
+        try {
+          writeFileSync(values.out, read(item.sha256), { flag: 'wx' });
+        } catch (error) {
+          fail(error.code === 'EEXIST' ? `${values.out} already exists: nothing was written. Choose another --out.` : `could not write ${values.out}: ${error.code ?? error.message}`);
+        }
+        code = 0;
+      }
+      if (values.json) console.log(JSON.stringify({ trace_id: id, dir, chain: verdict.integrity, items, saved: values.out ?? null }, null, 2));
+      else {
+        printEvidence(report, dir, items);
+        if (values.out) console.log(`saved     ${plain(values.out)}: the exact file whose SHA-256 step ${sequence} recorded`);
+      }
+    } else if (values.json) console.log(JSON.stringify({ trace_id: id, dir, chain: verdict.integrity, ...report }, null, 2));
+    else {
+      printEvidence(report, dir);
+      const unlisted = unlistedFiles(dir, index);
+      if (unlisted.length) console.log(`unlisted  ${unlisted.length} file(s) in ${plain(dir)}/files that no step names in index.json: kept, but tied to no step`);
+      printVerdict(verdict, 'chain    ');
+    }
+    process.exit(code);
+  } else if (action === 'pack') {
+    const id = traceIdFrom(rest[0]);
+    const dir = values.dir ?? evidenceDir(id);
+    const { view, rows, verdict } = await fetchAndCheck(client, id);
+    // A chain that does not hold is never packed as if it were evidence.
+    if (verdict.integrity !== 'intact') {
+      printVerdict(verdict, 'checked  ');
+      fail('the chain does not hold: no pack was made.');
+    }
+    const { hidden, withhold } = withheldFrom(view);
+    const traceJson = toExport(view, rows, withhold);
+    const kept = dir ? readIndex(dir, id) : null;
+    if (dir && !kept) fail(`${dir}/index.json cannot be read: no pack was made.`);
+    // A step hidden on the link takes its evidence out of the pack with it.
+    // Only items and receipts with a whole-number place go in, and none of a withheld place.
+    // Local file names stay here: a pack is passed on, and a name can say more than its step does.
+    const index = {
+      format: 'sellat-trace-evidence/1',
+      trace_id: kept?.trace_id ?? id,
+      items: (kept?.items ?? [])
+        .filter((item) => Number.isSafeInteger(item?.sequence) && !withhold.has(item.sequence))
+        .map(({ sequence, field, sha256, size }) => ({ sequence, field, sha256, size })),
+    };
+    const read = (hash) => (dir ? readKept(dir, hash) : null);
+    const receipts = readReceipts(id).records.filter((record) => Number.isSafeInteger(record?.sequence_number) && !withhold.has(record.sequence_number));
+    // Checked before anything is written: a pack whose files contradict their steps is not made.
+    const report = checkEvidence(index, readTraceFile(traceJson).entries, read);
+    if (!report.ok) {
+      if (values.json) console.log(JSON.stringify({ trace_id: id, saved: null, ...report }, null, 2));
+      else printEvidence(report, dir);
+      fail('the kept files do not all match their steps: no pack was made. "sellat trace evidence" shows which.');
+    }
+    const zip = packEvidence({ traceJson, index, read, receipts: receipts.length ? receipts.map((record) => jcs(record)).join('\n') + '\n' : null });
+    const out = values.out ?? `sellat-trace-${id.slice(0, 8)}.zip`;
+    try {
+      writeFileSync(out, zip, { flag: 'wx' });
+    } catch (error) {
+      fail(error.code === 'EEXIST' ? `${out} already exists: no pack was written. Choose another --out.` : `could not write ${out}: ${error.code ?? error.message}`);
+    }
+    if (values.json) console.log(JSON.stringify({ trace_id: id, saved: out, bytes: zip.length, state: view.state, withheld: [...withhold], receipts: receipts.length, ...report }, null, 2));
+    else {
+      printTrace(view);
+      console.log('');
+      if (report.items.length) printEvidence(report, null);
+      else console.log('evidence  none kept for this trace on this machine: the pack holds the record and its receipts only.');
+      console.log('');
+      console.log(`saved     ${plain(out)} (${zip.length} bytes): trace.json, ${new Set(index.items.map((item) => item.sha256)).size} evidence file(s), ${receipts.length} receipt(s), LEEME.txt`);
+      if (withhold.size) console.log(`          steps ${[...withhold].join(', ')} as on the link: place and hash, no content, no evidence. --with-hidden keeps them, for you only.`);
+      else if (hidden.size) console.log(`          with steps ${[...hidden].join(', ')} in full, though the link hides them: keep this file to yourself.`);
+      if (view.state !== 'closed') console.log('          The trace is still open: "sellat trace end", then pack it again.');
+      console.log(`          Anyone checks it without Sellat: npx -y sellat-verify trace ${plain(out)} --fetch`);
+    }
+    process.exit(0);
   } else if (action === 'verify') {
     const [path] = rest;
-    if (!path) failUsage('trace verify needs a file: the trace.json of "sellat trace show --out" or of a shared link, or a .jsonl of records.');
+    if (!path) failUsage('trace verify needs a file: the trace.json of "sellat trace show --out" or of a shared link, a .jsonl of records, or a pack .zip.');
     if (rest.length > 1) failUsage('trace verify checks one file at a time.');
-    let raw;
+    let bytes;
     try {
-      raw = readFileSync(path, 'utf8');
+      bytes = readFileSync(path);
     } catch (error) {
       failUsage(`could not open ${path}: ${error.code ?? error.message}`);
+    }
+    // A pack is a ZIP of the trace and its evidence; read, but not a pack, it is a failed check.
+    let pack = null;
+    if (looksLikeZip(bytes)) {
+      try {
+        pack = openPack(bytes);
+      } catch (error) {
+        fail(`${path} is not a Sellat Trace pack: ${error.message}`);
+      }
+    }
+    const raw = pack ? pack.traceText : bytes.toString('utf8');
+    let evidence = pack ? { index: pack.index, read: pack.read, where: null } : null;
+    if (values.dir && pack) failUsage('a pack carries its own evidence: check it alone, or check its trace.json with --dir.');
+    if (values.dir) {
+      const index = existsSync(join(values.dir, 'index.json')) ? readIndex(values.dir) : null;
+      if (!index) failUsage(`${values.dir}/index.json cannot be read: is that an evidence folder ("sellat trace evidence" names it)?`);
+      evidence = { index, read: (hash) => readKept(values.dir, hash), where: values.dir };
     }
     let entries;
     try {
@@ -711,13 +977,28 @@ async function traceCommand([action, ...rest]) {
     }
     // The receipts of the trace the file says it is, when this machine has them. A file that names
     // another trace finds none, and the verdict says which trace it looked under.
-    const verdict = withReceipts(verifyEntries(entries, signed), entries, entries[0]?.record?.session_id);
-    if (values.json) console.log(JSON.stringify(verdict, null, 2));
+    let carried = [];
+    if (pack?.receipts) {
+      try {
+        carried = fromJsonl(pack.receipts);
+      } catch {
+        fail(`the receipts.jsonl of ${path} cannot be read.`);
+      }
+    }
+    const verdict = withReceipts(verifyEntries(entries, signed), entries, entries[0]?.record?.session_id, carried);
+    const report = evidence ? checkEvidence(evidence.index, entries, evidence.read) : null;
+    if (values.json) console.log(JSON.stringify(report ? { ...verdict, evidence: report } : verdict, null, 2));
     else {
       printVerdict(verdict, 'checked  ');
       console.log('          (the chain and its signatures. For the date: npx sellat-verify trace <trace.json> --fetch)');
+      if (report) {
+        console.log('');
+        printEvidence(report, evidence.where);
+      }
     }
-    process.exit(verdictCode(verdict));
+    // Evidence that contradicts its steps breaks the check, whatever the chain says.
+    const code = verdictCode(verdict);
+    process.exit(report && !report.ok && code !== 1 ? 1 : code);
   } else if (action === 'receipts') {
     const id = traceIdFrom(rest[0]);
     const path = receiptsPath(id);
@@ -732,7 +1013,7 @@ async function traceCommand([action, ...rest]) {
       else console.log('          None yet: a receipt is kept when this machine starts, steps or ends a signed trace.');
     }
   } else {
-    fail('trace needs: start | step | end | show | hide | verify | receipts. See: sellat --help');
+    fail('trace needs: start | step | end | show | hide | evidence | pack | verify | receipts. See: sellat --help');
   }
 }
 
