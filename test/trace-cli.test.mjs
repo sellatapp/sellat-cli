@@ -19,6 +19,8 @@ import { fromJsonl, recordHash, verifyEntries } from '../src/trace.mjs';
 const bin = new URL('../bin/sellat.mjs', import.meta.url).pathname;
 const TRACE = '11111111-1111-4111-8111-111111111111';
 const sha = (data) => createHash('sha256').update(data).digest('hex');
+/** Evidence is kept in a folder of the test's own, never in the home directory. */
+const EVIDENCE_ROOT = mkdtempSync(join(tmpdir(), 'sellat-cli-evidence-'));
 
 /** What the mock answers, and what it saw. */
 let api;
@@ -98,7 +100,7 @@ beforeEach(() => {
 
 function run(...args) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [bin, ...args], { env: { ...process.env, SELLAT_API_URL: base, SELLAT_API_TOKEN: 'sellat_test', SELLAT_TRACE_ID: TRACE } });
+    const child = spawn(process.execPath, [bin, ...args], { env: { ...process.env, SELLAT_API_URL: base, SELLAT_API_TOKEN: 'sellat_test', SELLAT_TRACE_ID: TRACE, SELLAT_EVIDENCE_DIR: EVIDENCE_ROOT } });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk) => (stdout += chunk));
@@ -293,7 +295,7 @@ test('text from the server cannot steer the terminal', async () => {
 });
 
 test('an API that cannot be reached is one line, not a stack trace', async () => {
-  const child = spawn(process.execPath, [bin, ...STEP], { env: { ...process.env, SELLAT_API_URL: 'http://127.0.0.1:9', SELLAT_API_TOKEN: 'sellat_test', SELLAT_TRACE_ID: TRACE } });
+  const child = spawn(process.execPath, [bin, ...STEP], { env: { ...process.env, SELLAT_API_URL: 'http://127.0.0.1:9', SELLAT_API_TOKEN: 'sellat_test', SELLAT_TRACE_ID: TRACE, SELLAT_EVIDENCE_DIR: EVIDENCE_ROOT } });
   let stderr = '';
   child.stderr.on('data', (chunk) => (stderr += chunk));
   const status = await new Promise((resolve) => child.on('close', resolve));

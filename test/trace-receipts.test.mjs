@@ -200,7 +200,7 @@ beforeEach(() => {
 function run(args, env = {}) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [bin, ...args], {
-      env: { ...process.env, SELLAT_API_URL: base, SELLAT_API_TOKEN: 'sellat_test', SELLAT_TRACE_ID: TRACE, SELLAT_RECEIPTS_DIR: receipts, ...env },
+      env: { ...process.env, SELLAT_API_URL: base, SELLAT_API_TOKEN: 'sellat_test', SELLAT_TRACE_ID: TRACE, SELLAT_RECEIPTS_DIR: receipts, SELLAT_EVIDENCE_DIR: join(receipts, 'evidence'), ...env },
     });
     let stdout = '';
     let stderr = '';

@@ -6,7 +6,7 @@ compatibility: Requires Node.js 18.11+, network access to sellat.app and a Sella
 metadata:
   author: sellat
   homepage: https://sellat.app/sellat-trace
-  version: "1.3.0"
+  version: "1.4.0"
 ---
 
 # Sellat Trace: a verifiable record of an agent's work
@@ -19,6 +19,10 @@ metadata:
    `tool_call` with `tool_name=web_search` and the `query`. A page you open:
    `tool_call` with `tool_name`, `title` and `url`. What it said:
    `tool_response` with a one-sentence `summary`. Public sources go in clear.
+   **Back every hash with its bytes:** save what you read or wrote to a file
+   and pass it as `--evidence response_hash=<that file>` (any hash key works):
+   the CLI hashes it, puts the hash in the step and keeps the exact file on
+   this machine. A hash nobody can show the bytes of proves nothing.
 3. **Your conclusion:** a `decision` with `decision_type=verdict` and a
    one-sentence `summary`.
 4. **Close it** (`trace end`) and give the user the link
@@ -30,6 +34,14 @@ metadata:
 7. **Tell the user where the receipts are**
    (`npx -y sellat-cli trace receipts`): the records Sellat signed, kept on
    this machine as you worked.
+8. **Make the pack:** `npx -y sellat-cli trace pack` — one ZIP with the
+   record, every kept file and the receipts, checkable without Sellat. Tell
+   the user where it is. In an environment that does not last (a cloud
+   sandbox), hand it over **before** the session ends: the kept files die
+   with the machine.
+9. **When the user asks for the proof of a step,** get it back:
+   `npx -y sellat-cli trace evidence --step <n> --out <file>` gives the exact
+   file and checks it against the step.
 
 The same over HTTP: «Without the CLI», below. The rest of this file is the
 detail of each point.
@@ -64,13 +76,16 @@ cannot show that no step is missing.
    private goes only as a hash**: personal data, secrets, a client's
    documents or messages, anything behind a login. When unsure, hash it. A
    step can be hidden later, never erased.
-4. **A step is worth only as much as the exact original.** A file's proof
-   covers the bytes that were hashed. Without custody, `--file` must point at
-   a frozen copy that nobody will change, and the user must know where it is
-   kept (for a log: copy it to `run-2026-12-02T08-00Z.log`, record that copy,
-   never touch it). Before recording something that keeps changing, tell the
-   user in one or two plain sentences and let them choose custody or a frozen
-   copy.
+4. **A step is worth only as much as the exact original.** A hash covers
+   the bytes that were hashed, and shows nothing without them. So every hash
+   you record is backed by its bytes: `--file` and `--evidence
+   <field>=<file>` copy them, as they are hashed, to this machine's evidence
+   folder (`~/.sellat/evidence/<trace-id>/`); that copy is the frozen
+   original. Never delete it, never set `SELLAT_EVIDENCE=off` or pass
+   `--no-evidence` unless the user asks. For what must survive this machine,
+   the user chooses custody (`--store`) or keeps the pack (`trace pack`).
+   Before recording something that keeps changing (a growing log), say so
+   in one or two plain sentences: the step covers it as it was then.
 5. **Record as you go, never at the end.** Open the record before you
    search, read or call anything — the record starts when the work starts.
    Then, after each action — a search, a page you open, a tool
@@ -108,8 +123,8 @@ In short — the whole life of a trace (details below; the same over HTTP in
 export SELLAT_TRACE_ID=$(npx -y sellat-cli trace start "Report Q3 – ACME · trace" --agent-version 1.0.0 --id-only)
 npx -y sellat-cli trace step --type decision --detail decision_type=generate --file ./report.pdf --idempotency-key step-1
 npx -y sellat-cli trace end
-npx -y sellat-cli trace show --out trace.json        # the file a third party checks
-npx -y sellat-verify trace trace.json --fetch        # chain + every record's date, without Sellat
+npx -y sellat-cli trace pack --out report-q3.zip     # record + kept files + receipts
+npx -y sellat-verify trace report-q3.zip --fetch     # chain, dates and every file, without Sellat
 ```
 
 `sellat-verify trace` also reads the saved answer of `GET /traces/{id}`
@@ -166,12 +181,18 @@ says «not anchored yet»; run it again.
      --detail "title=Cars and vans – Climate Action" \
      --detail url=https://climate.ec.europa.eu/eu-action/transport-decarbonisation/road-transport/cars-and-vans_en
    # 2. what it said, in one sentence: a tool_response; parent_call_id is
-   #    record.record_id from step 1's --json answer
+   #    record.record_id from step 1's --json answer. Save the text you read
+   #    first: --evidence hashes it and keeps it, so the hash can be shown
    npx -y sellat-cli trace step --type tool_response --idempotency-key src-1-read \
-     --detail tool_name=open_page --detail response_hash=<sha256 of the text you read> \
+     --detail tool_name=open_page --evidence response_hash=./sources/src-1.txt \
      --detail parent_call_id=<record_id of step 1> \
      --detail "summary=Regulation (EU) 2023/851 sets a 100 % CO2 cut for new cars from 2035"
    ```
+
+   `--evidence <field>=-` reads standard input instead of a file (for a
+   `parameters_hash`: `printf %s "<the URL>" | npx -y sellat-cli trace step …
+   --evidence parameters_hash=-`). `input_hash` and `output_hash` can be
+   backed the same way.
 
    A web search is the same pair with `tool_name=web_search` and the query
    as `query=`. After the last source, one `decision` with
@@ -188,8 +209,9 @@ says «not anchored yet»; run it again.
    `--idempotency-key`, which finishes the upload without recording the
    step twice), or the file's qualified seal was not issued (tell the user;
    `sellat seal <file id>` adds it later). Tell the user either way. Without custody, `--file` must point at
-   a frozen copy (rule 4). Hashes in `--detail` are SHA-256 of what you sent or received,
-   never the content itself. Use `--idempotency-key` so a retry does not
+   a frozen copy (rule 4): the CLI keeps it in the evidence folder. Hashes are
+   SHA-256 of what you sent or received, never the content itself — give the
+   content to `--evidence`, which keeps it here and sends only the hash. Use `--idempotency-key` so a retry does not
    write the step twice. A denial or an escalation must be recorded
    **before** acting, with `--phase pre_execution` — and only if that is
    really when you record it.
@@ -259,6 +281,32 @@ again by itself. If it still gives up, the step is not in the record: send
 that same step again before going on — never skip it, and never write it
 down later as if it had been recorded then.
 
+### The evidence: the bytes behind every hash
+
+A step carries hashes; the evidence is the exact bytes they were computed
+from, kept on this machine as you work — never sent unless the user chose
+custody. It turns «the agent says» into «here are the documents it used,
+and each one is the one it recorded».
+
+- `npx -y sellat-cli trace evidence` lists what is kept for the trace, checks
+  every file against its step and says which hashes have no file;
+  `--step <n> --out <file>` gives back one step's exact file (`--field
+  <key>` when a step has several).
+- `npx -y sellat-cli trace pack [--out <file.zip>]`: `trace.json`, every kept
+  file, the receipts and a LEEME in one ZIP. Anyone checks it without Sellat:
+  `npx -y sellat-verify trace <file.zip> --fetch` — the chain, the signatures,
+  the dates and every file against its step. A step hidden on the link is
+  written as on the link, and its file stays out of the pack.
+- **A pack carries the files themselves.** Share it only with someone who
+  may read them; hide a step first (rule 3) to keep its file out.
+- In a chat with no disk (Claude or ChatGPT through the connector) there is
+  no evidence folder: say so, and the user keeps the documents or uses
+  custody.
+
+Say exactly what it adds: the evidence shows which exact bytes each hash is
+of. It does not show that a tool really answered those bytes, nor that your
+conclusions are right.
+
 ### Without the CLI: the same trace over HTTP
 
 When you cannot run `npx`, call the API directly (base
@@ -285,6 +333,9 @@ already in canonical form (RFC 8785); the SHA-256 of its UTF-8 bytes is its
 32-byte digests**, concatenated in order (not their hex text), and its
 `record_count` counts every record, itself included. Every field, status and
 limit is in `/developers/openapi.json`.
+
+Over HTTP the evidence is yours to keep too: save every text you hash, named
+by its SHA-256, and hand the files over with the record.
 
 Over HTTP the receipts are yours to keep: the `record` in each answer —
 open, every step, close — carries Sellat's `signature`. Save each one as it
