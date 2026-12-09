@@ -131,6 +131,18 @@ test('steps kept in parallel do not lose each other\'s lines in the index', asyn
   const index = readIndex(join(dir, id), id);
   assert.deepEqual(index.items.map((item) => item.sequence), Array.from({ length: 24 }, (_, n) => n + 1));
   assert.ok(!existsSync(join(dir, id, 'index.lock')));
+
+  // A lock left by a step that was killed is taken over at once, not waited out.
+  const pid = await new Promise((resolve) => {
+    const child = spawn(process.execPath, ['-e', '']);
+    child.on('close', () => resolve(child.pid));
+  });
+  writeFileSync(join(dir, id, 'index.lock'), `${pid} left-behind`);
+  const started = Date.now();
+  const after = keepEvidence(id, 99, [{ field: 'output_hash', bytes: Buffer.from('after the crash') }], { SELLAT_EVIDENCE_DIR: dir });
+  assert.equal(after.problem, null);
+  assert.ok(Date.now() - started < 2000);
+  assert.ok(!existsSync(join(dir, id, 'index.lock')));
 });
 
 test('checking evidence: the file must still hash to its name, and its step must carry that hash in that field', () => {
@@ -242,7 +254,7 @@ test('a ZIP is written and read back byte for byte, deflated or stored; anything
   // A directory that points outside the file.
   const outside = Buffer.from(zip);
   outside.writeUInt32LE(0xfffffff0, outside.length - 22 + 16);
-  assert.throws(() => readZip(outside), /damaged/);
+  assert.throws(() => readZip(outside), /not where its end record says/);
   // An entry that claims more bytes than the file holds.
   const one = writeZip([{ name: 'x', data: Buffer.from([1, 2, 3]) }]);
   const central = one.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
@@ -257,12 +269,23 @@ test('a ZIP is written and read back byte for byte, deflated or stored; anything
   locked.writeUInt16LE(1, locked.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])) + 8);
   assert.throws(() => readZip(locked), /encrypted/);
   // Declared sizes past the cap are refused before anything is inflated.
+  // (sizes changed in both headers, so that only the cap is left to catch it)
   const bomb = writeZip([{ name: 'a', data: Buffer.alloc(10) }, { name: 'b', data: Buffer.alloc(10) }]);
-  let at = bomb.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
-  bomb.writeUInt32LE(0x7fffffff, at + 24);
-  at = bomb.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]), at + 4);
-  bomb.writeUInt32LE(0x7fffffff, at + 24);
+  for (const [signature, offset] of [[[0x50, 0x4b, 0x01, 0x02], 24], [[0x50, 0x4b, 0x03, 0x04], 22]]) {
+    for (let at = bomb.indexOf(Buffer.from(signature)); at >= 0; at = bomb.indexOf(Buffer.from(signature), at + 4)) bomb.writeUInt32LE(0x7fffffff, at + offset);
+  }
   assert.throws(() => readZip(bomb), /1 GB/);
+  assert.throws(() => readZip(writeZip([{ name: 'trace.json', data: Buffer.alloc(100) }]), { maxSize: () => 50 }), /larger than a pack holds/);
+  // Extra bytes after the end record, a comment, or an entry the directory does not name: refused.
+  assert.throws(() => readZip(Buffer.concat([zip, Buffer.from('x')])), /not a ZIP|end record/);
+  const commented = Buffer.from(zip);
+  commented.writeUInt16LE(1, commented.length - 2);
+  assert.throws(() => readZip(commented));
+  const hiddenEntry = writeZip([{ name: 'a', data: Buffer.from('x') }]);
+  const directoryAt = hiddenEntry.readUInt32LE(hiddenEntry.length - 22 + 16);
+  const smuggled = Buffer.concat([hiddenEntry.subarray(0, directoryAt), writeZip([{ name: 'b', data: Buffer.from('y') }]).subarray(0, 32), hiddenEntry.subarray(directoryAt)]);
+  smuggled.writeUInt32LE(directoryAt + 32, smuggled.length - 22 + 16);
+  assert.throws(() => readZip(smuggled), /does not name/);
 });
 
 test('a pack holds the trace, the evidence, the receipts and a LEEME, and opens back to the same', () => {
