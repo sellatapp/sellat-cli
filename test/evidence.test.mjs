@@ -114,6 +114,7 @@ test('checking evidence: the file must still hash to its name, and its step must
   const read = (hash) => files.get(hash) ?? null;
   const index = {
     format: 'sellat-trace-evidence/1',
+    trace_id: records[0].session_id,
     items: [
       { sequence: 1, field: 'action_detail.response_hash', sha256: sha(PAGE) },
       { sequence: 2, field: 'output_hash', sha256: sha(REPORT) },
@@ -142,6 +143,21 @@ test('checking evidence: the file must still hash to its name, and its step must
   const report = checkEvidence(index, hidden, read);
   assert.equal(report.items[0].step, 'hidden');
   assert.equal(report.ok, true);
+
+  // Evidence kept for another trace (or for none named) is never compared, and fails.
+  for (const trace_id of ['22222222-2222-4222-8222-222222222222', undefined]) {
+    const other = checkEvidence({ ...index, trace_id }, entries, read);
+    assert.equal(other.ok, false);
+    assert.equal(other.foreign, true);
+    assert.equal(other.matched, 0);
+    assert.ok(other.items.every((item) => item.step === 'other-trace'));
+  }
+  assert.equal(checkEvidence({ ...index, trace_id: records[0].session_id.toUpperCase() }, entries, read).ok, true);
+
+  // An index that lies about types never matches: a place written as text, a hash that is not one.
+  const odd = checkEvidence({ ...index, items: [{ sequence: '1', field: 'action_detail.response_hash', sha256: sha(PAGE) }, { sequence: 2, field: 'output_hash', sha256: '../x' }, null] }, entries, read);
+  assert.deepEqual(odd.items.map((item) => [item.file, item.step]), [['ok', 'absent'], ['missing', 'differs'], ['missing', 'absent']]);
+  assert.equal(odd.ok, false);
 });
 
 test('a ZIP is written and read back byte for byte, deflated or stored; anything else is refused', () => {
@@ -163,6 +179,25 @@ test('a ZIP is written and read back byte for byte, deflated or stored; anything
   const damaged = Buffer.from(zip);
   damaged[40] ^= 0xff;
   assert.throws(() => readZip(damaged));
+
+  // One name twice: a reader could show one and check the other.
+  assert.throws(() => readZip(writeZip([{ name: 'trace.json', data: Buffer.from('a') }, { name: 'trace.json', data: Buffer.from('b') }])), /twice/);
+  // A directory that points outside the file.
+  const outside = Buffer.from(zip);
+  outside.writeUInt32LE(0xfffffff0, outside.length - 22 + 16);
+  assert.throws(() => readZip(outside), /damaged/);
+  // An entry that claims more bytes than the file holds.
+  const one = writeZip([{ name: 'x', data: Buffer.from([1, 2, 3]) }]);
+  const central = one.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+  one.writeUInt32LE(0x7fffffff, central + 20);
+  assert.throws(() => readZip(one), /damaged/);
+  // Declared sizes past the cap are refused before anything is inflated.
+  const bomb = writeZip([{ name: 'a', data: Buffer.alloc(10) }, { name: 'b', data: Buffer.alloc(10) }]);
+  let at = bomb.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+  bomb.writeUInt32LE(0x7fffffff, at + 24);
+  at = bomb.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]), at + 4);
+  bomb.writeUInt32LE(0x7fffffff, at + 24);
+  assert.throws(() => readZip(bomb), /1 GB/);
 });
 
 test('a pack holds the trace, the evidence, the receipts and a LEEME, and opens back to the same', () => {
@@ -336,6 +371,11 @@ test('trace evidence lists what is kept, checks it against the trace, and gives 
   assert.equal(readFileSync(out, 'utf8'), PAGE);
   assert.match(one.stdout, /the exact file whose SHA-256 step 1 recorded/);
 
+  // Never over an existing file.
+  const again = await run('trace', 'evidence', id, '--step', '1', '--out', out);
+  assert.equal(again.status, 1);
+  assert.match(again.stderr, /already exists/);
+
   const nothing = await run('trace', 'evidence', id, '--step', '3');
   assert.equal(nothing.status, 1);
   assert.match(nothing.stderr, /no evidence is kept for step 3/);
@@ -345,6 +385,36 @@ test('trace evidence lists what is kept, checks it against the trace, and gives 
   const changed = await run('trace', 'evidence', id);
   assert.equal(changed.status, 1);
   assert.match(changed.stdout, /#2 .* file changed/);
+  writeFileSync(join(dir, 'files', sha(REPORT)), REPORT);
+
+  // A file whose step says another hash is not given back as that step's evidence.
+  const index = JSON.parse(readFileSync(join(dir, 'index.json'), 'utf8'));
+  index.items.push({ sequence: 2, field: 'action_detail.response_hash', sha256: sha(PAGE), size: PAGE.length });
+  writeFileSync(join(dir, 'index.json'), JSON.stringify(index));
+  const wrong = join(scratch(), 'wrong.txt');
+  const refused = await run('trace', 'evidence', id, '--step', '2', '--field', 'response_hash', '--out', wrong);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /does not carry this file's hash/);
+  assert.ok(!existsSync(wrong));
+});
+
+test('evidence kept for another trace is not compared, and fails', async () => {
+  const { id, dir } = serveEvidenceTrace();
+  const index = JSON.parse(readFileSync(join(dir, 'index.json'), 'utf8'));
+  writeFileSync(join(dir, 'index.json'), JSON.stringify({ ...index, trace_id: '22222222-2222-4222-8222-222222222222' }));
+  const out = await run('trace', 'evidence', id);
+  assert.equal(out.status, 1);
+  assert.match(out.stdout, /kept for ANOTHER trace/);
+  const pack = await run('trace', 'pack', id, '--out', join(scratch(), 'p.zip'));
+  assert.equal(pack.status, 1);
+  assert.match(pack.stderr, /no pack was made/);
+});
+
+test('a detail key that objects already have is still a key: --evidence constructor=<file>', async () => {
+  const page = fileWith(PAGE);
+  const out = await run('trace', 'step', '--type', 'tool_response', '--detail', 'tool_name=x', '--evidence', `constructor=${page}`);
+  assert.equal(out.status, 0, out.stderr);
+  assert.equal(stepBody().action_detail.constructor, sha(PAGE));
 });
 
 test('trace pack makes one ZIP that trace verify checks offline, evidence included; a hidden step takes its evidence out', async () => {
@@ -379,6 +449,33 @@ test('trace pack makes one ZIP that trace verify checks offline, evidence includ
   assert.ok(!inside.has(`evidence/files/${sha(PAGE)}`));
   assert.ok(!inside.get('trace.json').toString().includes(sha(PAGE)));
   assert.match(hidden.stdout, /steps 1 as on the link/);
+
+  // A place written as text in the local index does not slip a hidden step's file into the pack.
+  const dir = join(root, id);
+  const index = JSON.parse(readFileSync(join(dir, 'index.json'), 'utf8'));
+  index.items = index.items.map((item) => (item.sequence === 1 ? { ...item, sequence: '1' } : item));
+  writeFileSync(join(dir, 'index.json'), JSON.stringify(index));
+  const textZip = join(scratch(), 'text.zip');
+  const text = await run('trace', 'pack', id, '--out', textZip);
+  assert.equal(text.status, 0, text.stderr + text.stdout);
+  assert.ok(!readZip(readFileSync(textZip)).has(`evidence/files/${sha(PAGE)}`));
+
+  // Never over an existing file; a pack is checked alone, not with --dir.
+  const over = await run('trace', 'pack', id, '--out', textZip);
+  assert.equal(over.status, 1);
+  assert.match(over.stderr, /already exists/);
+  const both = await run('trace', 'verify', zipPath, '--dir', dir);
+  assert.equal(both.status, 2);
+});
+
+test('a pack whose kept files contradict their steps is not made', async () => {
+  const { id, dir } = serveEvidenceTrace();
+  writeFileSync(join(dir, 'files', sha(REPORT)), 'edited');
+  const zipPath = join(scratch(), 'bad.zip');
+  const made = await run('trace', 'pack', id, '--out', zipPath);
+  assert.equal(made.status, 1);
+  assert.match(made.stderr, /no pack was made/);
+  assert.ok(!existsSync(zipPath));
 });
 
 test('trace verify --dir checks a trace.json against an evidence folder', async () => {

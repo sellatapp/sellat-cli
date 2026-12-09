@@ -371,7 +371,7 @@ function stepEvidence(detail, inputHash, hasFile) {
       outputHash = hash;
       field = 'output_hash';
     } else {
-      if (detail[key] !== undefined && String(detail[key]).toLowerCase() !== hash) fail(`--detail ${key} and --evidence ${key}=${path} disagree: the file's SHA-256 is ${hash}.`);
+      if (Object.hasOwn(detail, key) && String(detail[key]).toLowerCase() !== hash) fail(`--detail ${key} and --evidence ${key}=${path} disagree: the file's SHA-256 is ${hash}.`);
       detail[key] = hash;
       field = `action_detail.${key}`;
     }
@@ -542,13 +542,13 @@ const fieldName = (field) => String(field).replace(/^action_detail\./, '');
 function printEvidence(report, where, only = null) {
   const items = only ?? report.items;
   for (const item of items) {
-    const state = item.file !== 'ok' ? `file ${item.file}` : item.step === 'matches' ? 'matches its step' : item.step === 'hidden' ? 'step hidden on this copy: not compared' : `step ${item.step}`;
+    const state = item.step === 'other-trace' ? 'kept for another trace: not compared' : item.file !== 'ok' ? `file ${item.file}` : item.step === 'matches' ? 'matches its step' : item.step === 'hidden' ? 'step hidden on this copy: not compared' : `step ${item.step}`;
     console.log(`#${plain(item.sequence).padEnd(4)} ${plain(fieldName(item.field)).padEnd(18)} ${plain(short(item.sha256))}  ${plain(item.size ?? '?')} B  ${plain(item.name ?? '')}  · ${state}`);
   }
   if (only) return;
   const total = report.matched + report.uncovered.length;
   console.log('');
-  console.log(`evidence  ${report.items.length} file(s)${where ? ` in ${plain(where)}` : ''}: ${report.ok ? 'every one is the file its step recorded' : 'NOT all of them match: see above'}`);
+  console.log(`evidence  ${report.items.length} file(s)${where ? ` in ${plain(where)}` : ''}: ${report.foreign ? 'they were kept for ANOTHER trace: none is compared' : report.ok ? 'every one is the file its step recorded' : 'NOT all of them match: see above'}`);
   console.log(`backed    ${report.matched} of the ${total} content hash(es) in the trace have their exact file`);
   if (report.uncovered.length) {
     const list = report.uncovered.slice(0, 8).map((one) => `#${one.sequence} ${fieldName(one.field)}`).join(', ');
@@ -850,13 +850,19 @@ async function traceCommand([action, ...rest]) {
         if (items.length > 1) fail(`step ${sequence} has ${items.length} files: choose one with --field (${items.map((item) => fieldName(item.field)).join(', ')}).`);
         const [item] = items;
         if (item.file !== 'ok') fail(`the file kept for step ${sequence} is ${item.file}: it cannot be given back as the step's evidence.`);
-        writeFileSync(values.out, read(item.sha256));
-        code = item.step === 'matches' && verdict.integrity === 'intact' ? 0 : 1;
+        if (verdict.integrity !== 'intact') fail('the chain does not hold: nothing was written.');
+        if (item.step !== 'matches') fail(`step ${sequence} does not carry this file's hash (${item.step}): nothing was written.`);
+        try {
+          writeFileSync(values.out, read(item.sha256), { flag: 'wx' });
+        } catch (error) {
+          fail(error.code === 'EEXIST' ? `${values.out} already exists: nothing was written. Choose another --out.` : `could not write ${values.out}: ${error.code ?? error.message}`);
+        }
+        code = 0;
       }
       if (values.json) console.log(JSON.stringify({ trace_id: id, dir, chain: verdict.integrity, items, saved: values.out ?? null }, null, 2));
       else {
         printEvidence(report, dir, items);
-        if (values.out) console.log(`saved     ${plain(values.out)}: ${items[0].step === 'matches' ? `the exact file whose SHA-256 step ${sequence} recorded` : `its step does NOT carry this hash (${items[0].step})`}`);
+        if (values.out) console.log(`saved     ${plain(values.out)}: the exact file whose SHA-256 step ${sequence} recorded`);
       }
     } else if (values.json) console.log(JSON.stringify({ trace_id: id, dir, chain: verdict.integrity, ...report }, null, 2));
     else {
@@ -878,13 +884,24 @@ async function traceCommand([action, ...rest]) {
     const kept = dir ? readIndex(dir, id) : null;
     if (dir && !kept) fail(`${dir}/index.json cannot be read: no pack was made.`);
     // A step hidden on the link takes its evidence out of the pack with it.
-    const index = { format: 'sellat-trace-evidence/1', trace_id: id, items: (kept?.items ?? []).filter((item) => !withhold.has(item.sequence)) };
+    // Only items and receipts with a whole-number place go in, and none of a withheld place.
+    const index = { format: 'sellat-trace-evidence/1', trace_id: kept?.trace_id ?? id, items: (kept?.items ?? []).filter((item) => Number.isSafeInteger(item?.sequence) && !withhold.has(item.sequence)) };
     const read = (hash) => (dir ? readKept(dir, hash) : null);
-    const receipts = readReceipts(id).records.filter((record) => !withhold.has(record.sequence_number));
+    const receipts = readReceipts(id).records.filter((record) => Number.isSafeInteger(record?.sequence_number) && !withhold.has(record.sequence_number));
+    // Checked before anything is written: a pack whose files contradict their steps is not made.
+    const report = checkEvidence(index, readTraceFile(traceJson).entries, read);
+    if (!report.ok) {
+      if (values.json) console.log(JSON.stringify({ trace_id: id, saved: null, ...report }, null, 2));
+      else printEvidence(report, dir);
+      fail('the kept files do not all match their steps: no pack was made. "sellat trace evidence" shows which.');
+    }
     const zip = packEvidence({ traceJson, index, read, receipts: receipts.length ? receipts.map((record) => jcs(record)).join('\n') + '\n' : null });
     const out = values.out ?? `sellat-trace-${id.slice(0, 8)}.zip`;
-    writeFileSync(out, zip);
-    const report = checkEvidence(index, readTraceFile(traceJson).entries, read);
+    try {
+      writeFileSync(out, zip, { flag: 'wx' });
+    } catch (error) {
+      fail(error.code === 'EEXIST' ? `${out} already exists: no pack was written. Choose another --out.` : `could not write ${out}: ${error.code ?? error.message}`);
+    }
     if (values.json) console.log(JSON.stringify({ trace_id: id, saved: out, bytes: zip.length, state: view.state, withheld: [...withhold], receipts: receipts.length, ...report }, null, 2));
     else {
       printTrace(view);
@@ -898,7 +915,7 @@ async function traceCommand([action, ...rest]) {
       if (view.state !== 'closed') console.log('          The trace is still open: "sellat trace end", then pack it again.');
       console.log(`          Anyone checks it without Sellat: npx -y sellat-verify trace ${plain(out)} --fetch`);
     }
-    process.exit(report.ok ? 0 : 1);
+    process.exit(0);
   } else if (action === 'verify') {
     const [path] = rest;
     if (!path) failUsage('trace verify needs a file: the trace.json of "sellat trace show --out" or of a shared link, a .jsonl of records, or a pack .zip.');
@@ -920,6 +937,7 @@ async function traceCommand([action, ...rest]) {
     }
     const raw = pack ? pack.traceText : bytes.toString('utf8');
     let evidence = pack ? { index: pack.index, read: pack.read, where: null } : null;
+    if (values.dir && pack) failUsage('a pack carries its own evidence: check it alone, or check its trace.json with --dir.');
     if (values.dir) {
       const index = existsSync(join(values.dir, 'index.json')) ? readIndex(values.dir) : null;
       if (!index) failUsage(`${values.dir}/index.json cannot be read: is that an evidence folder ("sellat trace evidence" names it)?`);
