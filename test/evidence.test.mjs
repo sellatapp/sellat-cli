@@ -195,6 +195,13 @@ test('checking evidence: the file must still hash to its name, and its step must
   }
   assert.equal(checkEvidence({ ...index, trace_id: records[0].session_id.toUpperCase() }, entries, read).ok, true);
 
+  // A file that cannot even be unpacked fails as damaged, it does not throw.
+  const broken = checkEvidence(index, entries, () => {
+    throw new Error('the ZIP entry is damaged');
+  });
+  assert.deepEqual(broken.items.map((item) => item.file), ['damaged', 'damaged']);
+  assert.equal(broken.ok, false);
+
   // A file named by many items is read and hashed once.
   let reads = 0;
   const counting = (hash) => {

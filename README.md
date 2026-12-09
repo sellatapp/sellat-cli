@@ -251,7 +251,8 @@ $ npx sellat-verify trace report-q3.json --fetch   # the chain, the signatures a
   link as the link does and leaves their files out (`--with-hidden` keeps
   them, for you only), leaves local file names out, and makes no pack when a
   kept file contradicts its step; **a pack carries the files themselves**, so
-  share it only with who may read them. `trace verify <pack.zip>` (or `trace verify trace.json --dir
+  share it only with who may read them. Send it as it was made: most tools
+  that re-zip it add fields a pack does not accept. `trace verify <pack.zip>` (or `trace verify trace.json --dir
   <folder>`) checks every file against its step: one that is not the file its
   step recorded fails the check (exit 1). In a sandbox that does not last,
   make the pack before the session ends. The evidence shows which exact bytes
