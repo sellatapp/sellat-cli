@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -102,6 +102,35 @@ test('evidence is kept once, named by its hash, readable by its owner only; swit
   const failed = keepEvidence(id, 1, [{ field: 'output_hash', bytes: Buffer.from('x') }], { SELLAT_EVIDENCE_DIR: file });
   assert.equal(failed.kept, 0);
   assert.equal(typeof failed.problem, 'string');
+
+  // A link or a device in the folder is not read as a kept file.
+  const linked = scratch();
+  mkdirSync(join(linked, 'files'));
+  const target = join(scratch(), 'secret');
+  writeFileSync(target, PAGE);
+  symlinkSync(target, join(linked, 'files', sha(PAGE)));
+  assert.equal(readKept(linked, sha(PAGE)), null);
+  symlinkSync('/dev/zero', join(linked, 'files', sha('zero')));
+  assert.equal(readKept(linked, sha('zero')), null);
+});
+
+test('steps kept in parallel do not lose each other\'s lines in the index', async () => {
+  const dir = scratch();
+  const id = 'a1b2c3d4-e5f6-4890-abcd-ef1234567890';
+  const module = new URL('../src/evidence.mjs', import.meta.url).href;
+  const one = (n) =>
+    new Promise((resolve) => {
+      const code = `import { keepEvidence } from ${JSON.stringify(module)}; const r = keepEvidence(${JSON.stringify(id)}, ${n}, [{ field: 'output_hash', bytes: Buffer.from('file ${n}') }], { SELLAT_EVIDENCE_DIR: ${JSON.stringify(dir)} }); if (r.problem) { console.error(r.problem); process.exit(1); }`;
+      const child = spawn(process.execPath, ['--input-type=module', '-e', code]);
+      let stderr = '';
+      child.stderr.on('data', (chunk) => (stderr += chunk));
+      child.on('close', (status) => resolve({ status, stderr }));
+    });
+  const results = await Promise.all(Array.from({ length: 24 }, (_, n) => one(n + 1)));
+  assert.ok(results.every((result) => result.status === 0), results.map((result) => result.stderr).join('\n'));
+  const index = readIndex(join(dir, id), id);
+  assert.deepEqual(index.items.map((item) => item.sequence), Array.from({ length: 24 }, (_, n) => n + 1));
+  assert.ok(!existsSync(join(dir, id, 'index.lock')));
 });
 
 test('checking evidence: the file must still hash to its name, and its step must carry that hash in that field', () => {
@@ -154,6 +183,34 @@ test('checking evidence: the file must still hash to its name, and its step must
   }
   assert.equal(checkEvidence({ ...index, trace_id: records[0].session_id.toUpperCase() }, entries, read).ok, true);
 
+  // A file named by many items is read and hashed once.
+  let reads = 0;
+  const counting = (hash) => {
+    reads += 1;
+    return read(hash);
+  };
+  const many = Array.from({ length: 500 }, (_, n) => ({ sequence: 100 + n, field: 'output_hash', sha256: sha(PAGE) }));
+  assert.equal(checkEvidence({ ...index, items: many }, entries, counting).ok, false);
+  assert.equal(reads, 1);
+
+  // session_hash is computed over the chain, not kept: a file behind it is not evidence.
+  const close = records.at(-1);
+  const computed = { ...index, items: [{ sequence: records.length - 1, field: 'action_detail.session_hash', sha256: close.action_detail.session_hash }] };
+  const sessionReport = checkEvidence(computed, entries, () => Buffer.from('x'));
+  assert.equal(sessionReport.matched, 0);
+  assert.equal(sessionReport.items[0].step, 'differs');
+
+  // A second item for one place and field is never a match.
+  const twice = checkEvidence({ ...index, items: [index.items[0], { ...index.items[0] }] }, entries, read);
+  assert.deepEqual(twice.items.map((item) => item.step), ['matches', 'repeated']);
+  assert.equal(twice.ok, false);
+
+  // What an index says comes back as plain values, whatever it held.
+  let deep = [];
+  for (let n = 0; n < 100000; n += 1) deep = [deep];
+  const plainItems = checkEvidence({ ...index, items: [{ sequence: deep, field: { x: 1 }, sha256: sha(PAGE), name: deep }] }, entries, read).items;
+  assert.deepEqual(plainItems[0], { sequence: null, field: null, sha256: sha(PAGE), size: null, file: 'ok', step: 'absent' });
+
   // An index that lies about types never matches: a place written as text, a hash that is not one.
   const odd = checkEvidence({ ...index, items: [{ sequence: '1', field: 'action_detail.response_hash', sha256: sha(PAGE) }, { sequence: 2, field: 'output_hash', sha256: '../x' }, null] }, entries, read);
   assert.deepEqual(odd.items.map((item) => [item.file, item.step]), [['ok', 'absent'], ['missing', 'differs'], ['missing', 'absent']]);
@@ -190,7 +247,15 @@ test('a ZIP is written and read back byte for byte, deflated or stored; anything
   const one = writeZip([{ name: 'x', data: Buffer.from([1, 2, 3]) }]);
   const central = one.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
   one.writeUInt32LE(0x7fffffff, central + 20);
-  assert.throws(() => readZip(one), /damaged/);
+  assert.throws(() => readZip(one), /damaged|another in the directory/);
+  // A local header whose name is not the directory's: two tools would read two files.
+  const renamed = writeZip([{ name: 'a', data: Buffer.from('x') }]);
+  renamed[30] = 'b'.charCodeAt(0);
+  assert.throws(() => readZip(renamed), /another in the directory/);
+  // Encrypted entries are not read.
+  const locked = writeZip([{ name: 'a', data: Buffer.from('x') }]);
+  locked.writeUInt16LE(1, locked.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])) + 8);
+  assert.throws(() => readZip(locked), /encrypted/);
   // Declared sizes past the cap are refused before anything is inflated.
   const bomb = writeZip([{ name: 'a', data: Buffer.alloc(10) }, { name: 'b', data: Buffer.alloc(10) }]);
   let at = bomb.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
@@ -214,7 +279,11 @@ test('a pack holds the trace, the evidence, the receipts and a LEEME, and opens 
   assert.equal(pack.receipts, '{"x":1}\n');
   assert.match(readZip(zip).get('LEEME.txt').toString(), /sellat-verify trace/);
   assert.equal(checkEvidence(pack.index, readTraceFile(pack.traceText).entries, pack.read).ok, true);
-  assert.throws(() => openPack(writeZip([{ name: 'other.txt', data: Buffer.from('x') }])), /no trace\.json/);
+  assert.throws(() => openPack(writeZip([{ name: 'LEEME.txt', data: Buffer.from('x') }])), /no trace\.json/);
+  // Only the names a pack has: anything else, a case variant, a backslash path, is refused before it is unpacked.
+  for (const name of ['other.txt', 'Trace.json', 'evidence\\files\\' + sha(PAGE), '../../x', '/abs.txt', `evidence/files/${sha(PAGE).toUpperCase()}`]) {
+    assert.throws(() => openPack(writeZip([{ name: 'trace.json', data: Buffer.from('{}') }, { name, data: Buffer.from('x') }])), /does not: refused/, name);
+  }
 });
 
 // --- The commands, against a mock API ---------------------------------------------
@@ -269,9 +338,13 @@ beforeEach(() => {
 });
 
 function run(...args) {
+  return runWith({}, ...args);
+}
+
+function runWith(extra, ...args) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [bin, ...args], {
-      env: { ...process.env, SELLAT_API_URL: base, SELLAT_API_TOKEN: 'sellat_test', SELLAT_TRACE_ID: STEP_TRACE, SELLAT_EVIDENCE_DIR: root, SELLAT_RECEIPTS: 'off' },
+      env: { ...process.env, SELLAT_API_URL: base, SELLAT_API_TOKEN: 'sellat_test', SELLAT_TRACE_ID: STEP_TRACE, SELLAT_EVIDENCE_DIR: root, SELLAT_RECEIPTS: 'off', ...extra },
     });
     let stdout = '';
     let stderr = '';
@@ -410,6 +483,17 @@ test('evidence kept for another trace is not compared, and fails', async () => {
   assert.match(pack.stderr, /no pack was made/);
 });
 
+test('a plain --file whose copy cannot be kept warns and still succeeds; asked-for evidence that cannot be kept is exit 3', async () => {
+  const blocked = join(scratch(), 'a-file');
+  writeFileSync(blocked, 'x');
+  const report = fileWith(REPORT, 'report.pdf');
+  const plainFile = await runWith({ SELLAT_EVIDENCE_DIR: blocked }, 'trace', 'step', '--type', 'decision', '--detail', 'decision_type=generate', '--file', report);
+  assert.equal(plainFile.status, 0, plainFile.stderr);
+  assert.match(plainFile.stderr, /warning: the evidence was not kept/);
+  const asked = await runWith({ SELLAT_EVIDENCE_DIR: blocked }, 'trace', 'step', '--type', 'tool_response', '--detail', 'tool_name=x', '--evidence', `response_hash=${fileWith(PAGE)}`);
+  assert.equal(asked.status, 3);
+});
+
 test('a detail key that objects already have is still a key: --evidence constructor=<file>', async () => {
   const page = fileWith(PAGE);
   const out = await run('trace', 'step', '--type', 'tool_response', '--detail', 'tool_name=x', '--evidence', `constructor=${page}`);
@@ -426,6 +510,9 @@ test('trace pack makes one ZIP that trace verify checks offline, evidence includ
   const files = readZip(readFileSync(zipPath));
   assert.ok(files.has('trace.json') && files.has('LEEME.txt') && files.has('evidence/index.json'));
   assert.equal(files.get(`evidence/files/${sha(PAGE)}`).toString(), PAGE);
+  // Local file names stay on this machine.
+  assert.ok(!files.get('evidence/index.json').toString().includes('page.txt'));
+  assert.ok(!files.get('evidence/index.json').toString().includes('report.pdf'));
 
   const checked = await run('trace', 'verify', zipPath);
   assert.notEqual(checked.status, 1, checked.stdout + checked.stderr);

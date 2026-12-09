@@ -246,10 +246,12 @@ $ npx sellat-verify trace report-q3.json --fetch   # the chain, the signatures a
   ```
 
   `trace evidence` says which of the trace's content hashes have their file
-  and which do not. `trace pack` writes the steps hidden on the link as the
-  link does and leaves their files out (`--with-hidden` keeps them, for you
-  only); **a pack carries the files themselves**, so share it only with who
-  may read them. `trace verify <pack.zip>` (or `trace verify trace.json --dir
+  and which do not; `--out` gives back only a file its step records, and
+  never over an existing file. `trace pack` writes the steps hidden on the
+  link as the link does and leaves their files out (`--with-hidden` keeps
+  them, for you only), leaves local file names out, and makes no pack when a
+  kept file contradicts its step; **a pack carries the files themselves**, so
+  share it only with who may read them. `trace verify <pack.zip>` (or `trace verify trace.json --dir
   <folder>`) checks every file against its step: one that is not the file its
   step recorded fails the check (exit 1). In a sandbox that does not last,
   make the pack before the session ends. The evidence shows which exact bytes

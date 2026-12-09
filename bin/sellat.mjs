@@ -4,11 +4,11 @@ import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createClient, isAnchored, isFailed, SellatApiError } from '../src/api.mjs';
-import { checkReceipts, jcs, readTraceFile, toExport, toJsonl, verifyEntries, verifyRows, verifySignature } from '../src/trace.mjs';
+import { checkReceipts, fromJsonl, jcs, readTraceFile, toExport, toJsonl, verifyEntries, verifyRows, verifySignature } from '../src/trace.mjs';
 import { trustedKeys } from '../src/trace-keys.mjs';
 import { keepReceipt, readReceipts, receiptsPath } from '../src/receipts.mjs';
 import { fileSize, mimeTypeFor, nameFromFilename, sha256File } from '../src/hash.mjs';
-import { checkEvidence, evidenceDir, keepEvidence, looksLikeZip, openPack, packEvidence, readIndex, readKept } from '../src/evidence.mjs';
+import { checkEvidence, evidenceDir, keepEvidence, looksLikeZip, openPack, packEvidence, readIndex, readKept, unlistedFiles } from '../src/evidence.mjs';
 
 const HELP = `sellat — proof of existence from your terminal (https://sellat.app)
 
@@ -483,8 +483,21 @@ const signed = { keyOf: trust.keyOf, signingSince: trust.signingSince };
  * that the trace contradicts — another record at its place, no entry there,
  * another trace — breaks the verdict: that is what a receipt is for.
  */
-function withReceipts(verdict, entries, traceId) {
-  const kept = readReceipts(traceId);
+function withReceipts(verdict, entries, traceId, carried = []) {
+  const local = readReceipts(traceId);
+  // The receipts kept on this machine, and those a pack carries: each must match the trace.
+  // One receipt held twice (here and in the pack) counts once.
+  const unique = new Map();
+  for (const record of [...local.records, ...carried]) {
+    let key;
+    try {
+      key = jcs(record);
+    } catch {
+      key = Symbol('unreadable');
+    }
+    unique.set(key, record);
+  }
+  const kept = { ...local, records: [...unique.values()] };
   // Whose trace this says it is: for what a missing signature means.
   const recorder = trust.recorder(entries[0]?.record);
   const receipts = { ...checkReceipts(entries, kept.records, { keyOf: trust.keyOf }), unreadable: kept.unreadable, path: kept.path, traceId };
@@ -541,10 +554,12 @@ const fieldName = (field) => String(field).replace(/^action_detail\./, '');
 /** The evidence of a trace against its steps, as `checkEvidence` reads it. */
 function printEvidence(report, where, only = null) {
   const items = only ?? report.items;
-  for (const item of items) {
-    const state = item.step === 'other-trace' ? 'kept for another trace: not compared' : item.file !== 'ok' ? `file ${item.file}` : item.step === 'matches' ? 'matches its step' : item.step === 'hidden' ? 'step hidden on this copy: not compared' : `step ${item.step}`;
+  // A long list is cut, not flooded: --json gives every item.
+  for (const item of items.slice(0, 200)) {
+    const state = item.step === 'other-trace' ? 'kept for another trace: not compared' : item.step === 'repeated' ? 'a second file for one step and field: not compared' : item.file !== 'ok' ? `file ${item.file}` : item.step === 'matches' ? 'matches its step' : item.step === 'hidden' ? 'step hidden on this copy: not compared' : `step ${item.step}`;
     console.log(`#${plain(item.sequence).padEnd(4)} ${plain(fieldName(item.field)).padEnd(18)} ${plain(short(item.sha256))}  ${plain(item.size ?? '?')} B  ${plain(item.name ?? '')}  · ${state}`);
   }
+  if (items.length > 200) console.log(`… and ${items.length - 200} more: --json lists every one`);
   if (only) return;
   const total = report.matched + report.uncovered.length;
   console.log('');
@@ -709,7 +724,8 @@ async function traceCommand([action, ...rest]) {
     }
     if (evidenceNote) {
       console.error(`warning: ${plain(evidenceNote)}`);
-      if (values.evidence?.length || kept?.problem) process.exitCode = 3;
+      // Exit 3 only when evidence was asked for; a plain --file keeps its copy as a courtesy.
+      if (values.evidence?.length) process.exitCode = 3;
     }
     receipt(id, result.record);
     const seal = result.file?.qualified;
@@ -867,6 +883,8 @@ async function traceCommand([action, ...rest]) {
     } else if (values.json) console.log(JSON.stringify({ trace_id: id, dir, chain: verdict.integrity, ...report }, null, 2));
     else {
       printEvidence(report, dir);
+      const unlisted = unlistedFiles(dir, index);
+      if (unlisted.length) console.log(`unlisted  ${unlisted.length} file(s) in ${plain(dir)}/files that no step names in index.json: kept, but tied to no step`);
       printVerdict(verdict, 'chain    ');
     }
     process.exit(code);
@@ -885,7 +903,14 @@ async function traceCommand([action, ...rest]) {
     if (dir && !kept) fail(`${dir}/index.json cannot be read: no pack was made.`);
     // A step hidden on the link takes its evidence out of the pack with it.
     // Only items and receipts with a whole-number place go in, and none of a withheld place.
-    const index = { format: 'sellat-trace-evidence/1', trace_id: kept?.trace_id ?? id, items: (kept?.items ?? []).filter((item) => Number.isSafeInteger(item?.sequence) && !withhold.has(item.sequence)) };
+    // Local file names stay here: a pack is passed on, and a name can say more than its step does.
+    const index = {
+      format: 'sellat-trace-evidence/1',
+      trace_id: kept?.trace_id ?? id,
+      items: (kept?.items ?? [])
+        .filter((item) => Number.isSafeInteger(item?.sequence) && !withhold.has(item.sequence))
+        .map(({ sequence, field, sha256, size }) => ({ sequence, field, sha256, size })),
+    };
     const read = (hash) => (dir ? readKept(dir, hash) : null);
     const receipts = readReceipts(id).records.filter((record) => Number.isSafeInteger(record?.sequence_number) && !withhold.has(record.sequence_number));
     // Checked before anything is written: a pack whose files contradict their steps is not made.
@@ -952,7 +977,15 @@ async function traceCommand([action, ...rest]) {
     }
     // The receipts of the trace the file says it is, when this machine has them. A file that names
     // another trace finds none, and the verdict says which trace it looked under.
-    const verdict = withReceipts(verifyEntries(entries, signed), entries, entries[0]?.record?.session_id);
+    let carried = [];
+    if (pack?.receipts) {
+      try {
+        carried = fromJsonl(pack.receipts);
+      } catch {
+        fail(`the receipts.jsonl of ${path} cannot be read.`);
+      }
+    }
+    const verdict = withReceipts(verifyEntries(entries, signed), entries, entries[0]?.record?.session_id, carried);
     const report = evidence ? checkEvidence(evidence.index, entries, evidence.read) : null;
     if (values.json) console.log(JSON.stringify(report ? { ...verdict, evidence: report } : verdict, null, 2));
     else {
