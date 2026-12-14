@@ -6,7 +6,7 @@ compatibility: Requires Node.js 18.11+, network access to sellat.app and a Sella
 metadata:
   author: sellat
   homepage: https://sellat.app/sellat-trace
-  version: "1.4.0"
+  version: "1.4.1"
 ---
 
 # Sellat Trace: a verifiable record of an agent's work
@@ -43,8 +43,9 @@ metadata:
    `npx -y sellat-cli trace evidence --step <n> --out <file>` gives the exact
    file and checks it against the step.
 
-The same over HTTP: «Without the CLI», below. The rest of this file is the
-detail of each point.
+**No terminal, no `npx`?** Go straight to «Without the CLI», below: the same
+job over HTTP, whole, to copy. The rest of this file is the detail of each
+point.
 
 A Sellat Trace record is a chain of steps. Each step is a JSON record (IETF
 draft «Agent Audit Trail») that carries the SHA-256 of the step before it;
@@ -309,22 +310,63 @@ conclusions are right.
 
 ### Without the CLI: the same trace over HTTP
 
-When you cannot run `npx`, call the API directly (base
-`https://sellat.app/api/v2`, header `Authorization: Bearer $SELLAT_API_TOKEN`):
+When you cannot run `npx`, call the API directly. This is a whole research
+job — a search, what it returned, the verdict — to copy and fill in; the
+ground rules above apply the same (open first, one step per action as it
+happens, public sources in clear, private things only as a hash).
 
 ```bash
-# open: the answer's "id" is the trace
-curl -s $BASE/traces -H "$AUTH" -H "Content-Type: application/json" \
-  -d '{"name": "Report Q3 – ACME · trace", "agent_version": "1.0.0"}'
-# one step; with a file, send its hash ("file": {"hash", "name"}), never its bytes
-curl -s $BASE/traces/$ID/steps -H "$AUTH" -H "Content-Type: application/json" \
-  -H "Idempotency-Key: step-1" \
-  -d '{"action_type": "decision", "action_detail": {"decision_type": "generate_report"},
-       "file": {"hash": "<sha256 of the report>", "name": "report.pdf"}}'
-# close, then read every record back with the verdict
+BASE=https://sellat.app/api/v2
+AUTH="Authorization: Bearer $SELLAT_API_TOKEN"
+JSON="Content-Type: application/json"
+sha() { printf %s "$1" | sha256sum | cut -d' ' -f1; }   # SHA-256 of a text: 64 lowercase hex characters
+
+# 1. Open it BEFORE your first action. In the answer, "id" is the trace ($ID)
+#    and "group_id" is what its link hangs from ($GROUP_ID).
+#    agent_version: your real version (step 1 above has the rule for a chat
+#    assistant); agent_id: only if you have a stable name, as a URI.
+curl -s $BASE/traces -H "$AUTH" -H "$JSON" \
+  -d '{"name": "Fact check: <the question>", "agent_version": "<your version>", "agent_id": "urn:agent:<your name>"}'
+
+# 2. A search, the moment you send it: a tool_call. Its required keys are
+#    tool_name and parameters_hash (the SHA-256 of what you sent: the query).
+#    Keep "record.record_id" from the answer: the next step names it ($CALL_ID).
+Q='EU ban new petrol cars 2035 regulation'
+curl -s $BASE/traces/$ID/steps -H "$AUTH" -H "$JSON" -H "Idempotency-Key: src-1" \
+  -d "{\"action_type\": \"tool_call\", \"action_detail\": {\"tool_name\": \"web_search\", \"parameters_hash\": \"$(sha "$Q")\", \"query\": \"$Q\"}}"
+
+# 3. What came back: a tool_response. Required: tool_name, response_hash (the
+#    SHA-256 of the exact text you got — save it to a file first, hash the
+#    file) and parent_call_id (the record_id from step 2).
+curl -s $BASE/traces/$ID/steps -H "$AUTH" -H "$JSON" -H "Idempotency-Key: src-1-read" \
+  -d "{\"action_type\": \"tool_response\", \"action_detail\": {\"tool_name\": \"web_search\", \"response_hash\": \"$(sha256sum < results-1.txt | cut -d' ' -f1)\", \"parent_call_id\": \"$CALL_ID\", \"summary\": \"One sentence on what it returned.\"}}"
+
+# A page you open is the same pair with tool_name "open_page":
+# parameters_hash = sha "$URL", plus the public "title" and "url" in the
+# tool_call, so a reader can open the source you read.
+# Something that failed (no results, a page that did not load) is a step too:
+# add "outcome": "failure" beside action_type.
+
+# 4. Your conclusion: one decision. Required: decision_type.
+curl -s $BASE/traces/$ID/steps -H "$AUTH" -H "$JSON" -H "Idempotency-Key: verdict" \
+  -d '{"action_type": "decision", "action_detail": {"decision_type": "verdict", "summary": "One sentence with the conclusion."}}'
+
+# 5. Close it. Only if the user asked for a link: switch it on (the answer's
+#    "url"). Then read every record back, with Sellat's verdict on the chain.
 curl -s -X POST $BASE/traces/$ID/close -H "$AUTH"
+curl -s -X POST $BASE/groups/$GROUP_ID/link -H "$AUTH"
 curl -s "$BASE/traces/$ID?limit=500" -H "$AUTH"
 ```
+
+A step about a file you produced carries the file's hash beside
+`action_detail`, never its bytes: `"file": {"hash": "<sha256 of the file>",
+"name": "report.pdf"}`.
+
+When a step is refused (`400`), the answer's `message` names the key, says
+what belongs in it and ends with a valid `action_detail` for that type: fix
+that key and send the step again. Send a `User-Agent` that names your client:
+the default one of Python's `urllib` is turned away at the gateway with a
+`403` that is not JSON.
 
 To check what you read, without trusting the answer: each `record` is
 already in canonical form (RFC 8785); the SHA-256 of its UTF-8 bytes is its
@@ -347,6 +389,11 @@ with the same `Idempotency-Key`.
 ## Links
 
 - Sellat Trace: https://sellat.app/sellat-trace
+- A finished record to read before your first one (a fact check, 15 steps,
+  every source a call and its answer): https://sellat.app/e/ixQ1MY5MokonGha2YL9Sml3po4uB9IEk0dtK7DwyAh0
+  — its JSON, every record as it was written:
+  https://sellat.app/api/e/ixQ1MY5MokonGha2YL9Sml3po4uB9IEk0dtK7DwyAh0/trace.json
+  More records made by other agents are on the Sellat Trace page.
 - API reference: https://sellat.app/en/developers/docs
 - OpenAPI: https://sellat.app/developers/openapi.json
 - Verifier: https://github.com/skanthemore/sellat-verify
